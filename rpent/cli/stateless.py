@@ -28,8 +28,9 @@ DEFAULT_MAX_INPUT_TOKENS = 300_000
 DEFAULT_STATELESS_CODE_MAX_CALLS = 32
 DEFAULT_STATELESS_CODE_TIMEOUT_S = 600.0
 DEFAULT_TURN_RETRIES = 3
-DEFAULT_CAPACITY_FAST_RETRIES = 5
+DEFAULT_CAPACITY_FAST_RETRIES: int | None = None
 DEFAULT_TURN_RETRY_BACKOFF_S = 30.0
+DEFAULT_TURN_RETRY_MAX_BACKOFF_S = 240.0
 DEFAULT_CODEX_STREAM_MAX_RETRIES = 0
 
 STATELESS_BACKENDS = ("codex", "api")
@@ -93,8 +94,9 @@ def add_stateless_cli_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=DEFAULT_CAPACITY_FAST_RETRIES,
         help=(
-            "Maximum fast-abort retries per turn on Codex upstream retry/capacity "
-            f"events for --planner stateless (default: {DEFAULT_CAPACITY_FAST_RETRIES})."
+            "Optional hard cap on fast-abort retries per turn on upstream capacity "
+            "events for --planner stateless (default: unlimited, bounded by "
+            "--planner-wall-timeout-s)."
         ),
     )
     parser.add_argument(
@@ -102,8 +104,18 @@ def add_stateless_cli_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=DEFAULT_TURN_RETRY_BACKOFF_S,
         help=(
-            "Backoff seconds between transient-failure turn retries for "
-            f"--planner stateless (default: {DEFAULT_TURN_RETRY_BACKOFF_S:g})."
+            "Base exponential backoff seconds between transient-failure turn retries "
+            f"for --planner stateless (default: {DEFAULT_TURN_RETRY_BACKOFF_S:g})."
+        ),
+    )
+    parser.add_argument(
+        "--planner-turn-retry-max-backoff-s",
+        type=float,
+        default=DEFAULT_TURN_RETRY_MAX_BACKOFF_S,
+        help=(
+            "Maximum exponential backoff cap in seconds between transient-failure "
+            "turn retries for --planner stateless "
+            f"(default: {DEFAULT_TURN_RETRY_MAX_BACKOFF_S:g})."
         ),
     )
     parser.add_argument(
@@ -163,6 +175,7 @@ _STATELESS_ONLY_FLAGS = (
     "--planner-turn-retries",
     "--planner-capacity-retries",
     "--planner-turn-retry-backoff-s",
+    "--planner-turn-retry-max-backoff-s",
     "--planner-wall-timeout-s",
     "--codex-stream-max-retries",
 )
@@ -183,13 +196,22 @@ def validate_stateless_args(
     capacity_retries = getattr(
         args, "planner_capacity_retries", DEFAULT_CAPACITY_FAST_RETRIES
     )
-    if capacity_retries < 0:
+    if capacity_retries is not None and capacity_retries < 0:
         raise ValueError("--planner-capacity-retries must be >= 0")
     turn_retry_backoff_s = getattr(
         args, "planner_turn_retry_backoff_s", DEFAULT_TURN_RETRY_BACKOFF_S
     )
     if not math.isfinite(turn_retry_backoff_s) or turn_retry_backoff_s < 0:
         raise ValueError("--planner-turn-retry-backoff-s must be a finite number >= 0")
+    turn_retry_max_backoff_s = getattr(
+        args, "planner_turn_retry_max_backoff_s", DEFAULT_TURN_RETRY_MAX_BACKOFF_S
+    )
+    if turn_retry_max_backoff_s is not None and (
+        not math.isfinite(turn_retry_max_backoff_s) or turn_retry_max_backoff_s < 0
+    ):
+        raise ValueError(
+            "--planner-turn-retry-max-backoff-s must be a finite number >= 0"
+        )
     wall_timeout_s = getattr(args, "planner_wall_timeout_s", None)
     if wall_timeout_s is not None and (
         not math.isfinite(wall_timeout_s) or wall_timeout_s <= 0

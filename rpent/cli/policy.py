@@ -64,10 +64,19 @@ def configure_policy(config: RunConfig, args: Namespace) -> RunConfig:
         "policy_mode": "code",
         "no_am": getattr(args, "no_am", False),
     }
-    if getattr(args, "planner", None) == "stateless":
+    from rpent.cli.stateless import resolve_code_explanation
+
+    planner = getattr(args, "planner", None)
+    code_explanation = resolve_code_explanation(
+        getattr(args, "code_explanation", None),
+        planner=planner,
+        backend=getattr(args, "stateless_backend", "codex"),
+        model=getattr(args, "model", None),
+    )
+    if planner == "stateless":
         prompt_vars["planner"] = "stateless"
-        prompt_vars["code_explanation"] = bool(getattr(args, "code_explanation", False))
-    elif getattr(args, "code_explanation", False):
+        prompt_vars["code_explanation"] = code_explanation
+    elif code_explanation:
         prompt_vars["code_explanation"] = True
     for name in ("memory_dir", "memory_inbox"):
         prompt_vars.pop(name, None)

@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 from collections.abc import Sequence
 
 # Duplicated as lightweight literals so importing rpent.cli.stateless (e.g.
 # for `rpent --help` in core-only environments) never eagerly pulls planner
 # dependencies such as pydantic_ai.
+DEFAULT_CODEX_STATELESS_MODEL = "gpt-6-astra"
 DEFAULT_MAX_CELLS = 120
 DEFAULT_MAX_INPUT_TOKENS = 300_000
 DEFAULT_STATELESS_CODE_MAX_CALLS = 32
@@ -67,9 +69,14 @@ def add_stateless_cli_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--code-explanation",
-        action="store_true",
-        default=False,
-        help="Prompt the model to include an explanation keyword argument on robo.* calls.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Prompt the model to include an explanation keyword argument on robo.* calls. "
+            "For --planner stateless, defaults to enabled for non-Qwen models (matching XR3's "
+            "teacher role for gpt-6-astra) and disabled for Qwen models; pass "
+            "--no-code-explanation to disable explicitly."
+        ),
     )
     parser.add_argument(
         "--stateless-tool-choice",
@@ -147,6 +154,31 @@ def add_stateless_cli_args(parser: argparse.ArgumentParser) -> None:
             "extra_body, omit_reasoning_effort)."
         ),
     )
+
+
+def resolve_code_explanation(
+    flag: bool | None,
+    *,
+    planner: str | None,
+    backend: str | None = "codex",
+    model: str | None = None,
+) -> bool:
+    """Resolve whether teacher action explanations are enabled.
+
+    Aligns with XR3's ``validate_xr3_v3.py:135-143`` rule: explicit
+    ``--code-explanation`` / ``--no-code-explanation`` always wins; otherwise
+    ``--planner stateless`` defaults to enabled for non-Qwen models (such as
+    ``gpt-6-astra``) and disabled for Qwen models. Non-stateless planners
+    default to ``False``.
+    """
+    if flag is not None:
+        return bool(flag)
+    if planner != "stateless":
+        return False
+    effective_model = model
+    if not effective_model and (backend or "codex") == "codex":
+        effective_model = os.environ.get("CODEX_MODEL") or DEFAULT_CODEX_STATELESS_MODEL
+    return "qwen" not in (effective_model or "").lower()
 
 
 def apply_stateless_cli_defaults(

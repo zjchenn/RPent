@@ -197,6 +197,33 @@ def move_delta_guidance(
     return guidance
 
 
+SEMANTIC_MAP_ENABLED_GUIDANCE = (
+    "Semantic map enabled: coarse segmented regions, category guesses and surface "
+    "bounds are estimates, not verified object identities or complete geometry. "
+    "IDs can change after motion; overlapping regions can duplicate one object. "
+    "observed means seen this capture, historical means not refreshed. Relations "
+    "are estimated near/above only, not containment, possession or task success. "
+    "Compare with current images and ground measurements."
+)
+
+SEMANTIC_MAP_DISABLED_GUIDANCE = (
+    "Semantic map disabled: no object-map memory or map relations are available. "
+    "Use current images, measured robot state and action feedback; do not assume "
+    "missing map information has been verified."
+)
+
+MAP_INPUT_GUIDANCE = (
+    "The model-visible semantic_map is a compact JSON table: zip columns with each objects row; "
+    "zip view_columns with each views row and relation_columns with each relations row. "
+    "source is an index into sources (null means unknown), preserving observation IDs. "
+    "center/bounds are world-meter visible-surface estimates rounded to 0.001 m, not grasp poses "
+    "or full object extents. verified flags are [identity,label], not implied by category. "
+    "historical rows and non-fresh views remain historical; near/above estimates do not prove "
+    "containment or success. Python data.state() and ACT execution keep the original detailed "
+    "state contract; this table is only the model-input presentation."
+)
+
+
 def code_system_prompt(
     variables: Mapping[str, object] | None = None,
 ) -> dict[str, PromptNode]:
@@ -213,6 +240,17 @@ def code_system_prompt(
     if vars_.get("code_explanation"):
         general += "\n" + TEACHER_EXPLANATION
 
+    semantic_map_enabled = bool(vars_.get("semantic_map_enabled", False))
+    semantic_map_block = (
+        (
+            SEMANTIC_MAP_ENABLED_GUIDANCE
+            if semantic_map_enabled
+            else SEMANTIC_MAP_DISABLED_GUIDANCE
+        )
+        + "\n"
+        + MAP_INPUT_GUIDANCE
+    )
+
     task_text = vars_.get("task_language")
     if not isinstance(task_text, str) or not task_text.strip():
         raw_task = vars_.get("task")
@@ -227,6 +265,7 @@ def code_system_prompt(
         "NATIVE_MOTION_DETAILS": (
             MOTION_GUIDANCE + "\n" + move_delta_guidance("agentview", python=True)
         ),
+        "SEMANTIC_MAP": semantic_map_block,
         "CAPABILITIES": "Enabled ACT primitives: "
         + ", ".join(sorted(XR3_PRIMITIVE_NAMES)),
     }

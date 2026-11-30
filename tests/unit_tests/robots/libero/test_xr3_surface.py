@@ -1203,10 +1203,21 @@ def test_xr3_code_system_prompt_sections_and_explanation_toggle():
             "code_explanation": False,
         }
     )
-    assert set(sections) == {"GENERAL", "NATIVE_MOTION_DETAILS", "CAPABILITIES", "TASK"}
+    assert set(sections) == {
+        "GENERAL",
+        "NATIVE_MOTION_DETAILS",
+        "SEMANTIC_MAP",
+        "CAPABILITIES",
+        "TASK",
+    }
     rendered = format_prompt(sections, variables={})
     assert "pixel_xy=[column,row]" in rendered
     assert "world_from_camera" in rendered
+    assert (
+        "Semantic map disabled: no object-map memory or map relations are available."
+        in rendered
+    )
+    assert "The model-visible semantic_map is a compact JSON table:" in rendered
     assert (
         "Enabled ACT primitives: finish, ground, move_delta, move_pose, set_gripper"
         in rendered
@@ -1229,3 +1240,26 @@ def test_xr3_code_system_prompt_sections_and_explanation_toggle():
     )
     assert "explanation keyword argument" in with_expl
     assert "TASK" not in code_system_prompt({"pointing_mode": "pixel", "task": 0})
+
+
+def test_xr3_data_state_and_finish_contracts_match_xr3_wording(tmp_path: Path):
+    tk, _ = _make_toolkit(tmp_path, pointing_mode="pixel")
+    tools = {t.name: t for t in tk.list_tools()}
+    data_state_desc = tools["data_state"].description
+    assert (
+        "gripper_qpos_m finger joint positions in meters, not opening width"
+        in data_state_desc
+    )
+    assert "progress_fields:" in data_state_desc
+    assert "observation_refs:" in data_state_desc
+    assert "measurements:" in data_state_desc
+    assert (
+        "Return a NumPy copy of an advertised observation array."
+        in tools["data_read"].description
+    )
+    finish_status_desc = tools["finish"].input_schema["properties"]["status"][
+        "description"
+    ]
+    assert (
+        "stuck is reserved for explicitly exhausted task budget" in finish_status_desc
+    )

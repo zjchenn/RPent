@@ -34,21 +34,71 @@ import numpy as np
 RESET_PROTOCOL = "libero_worker_python_numpy_seed_v1"
 
 
-def seed_legacy_rngs(seed: int | np.integer) -> None:
-    """Seed both Python's ``random`` and NumPy's legacy ``np.random`` singletons."""
+def _validate_seed(seed: int | np.integer) -> int:
     if (
         not isinstance(seed, (int, np.integer))
         or isinstance(seed, bool)
         or not 0 <= int(seed) < 2**32
     ):
         raise ValueError("LIBERO reset needs an unsigned 32-bit seed")
-    int_seed = int(seed)
+    return int(seed)
+
+
+def seed_legacy_rngs(seed: int | np.integer) -> None:
+    """Seed both Python's ``random`` and NumPy's legacy ``np.random`` singletons."""
+    int_seed = _validate_seed(seed)
     random.seed(int_seed)
     np.random.seed(int_seed)
 
 
+def seed_env_generators(env: Any, seed: int | np.integer) -> None:
+    """Deterministically rebind robosuite 1.5 ``np.random.Generator`` sampler RNGs.
+
+    In ``robosuite 1.5`` / ``rpent-liberopro``, ``ControlEnv.seed()`` replaces
+    ``env.env.rng`` but leaves ``placement_initializer`` and its child
+    ``UniformRandomSampler`` objects holding unseeded ``np.random.default_rng()``
+    generators created with OS entropy at ``__init__`` time. Fixed ``qpos``
+    init-states do not restore fixture body poses, so rebinding those sampler
+    generators is required alongside ``seed_legacy_rngs`` for bit-exact resets.
+    """
+    int_seed = _validate_seed(seed)
+    inner = getattr(env, "env", env)
+    rng = np.random.default_rng(int_seed)
+    if isinstance(getattr(inner, "rng", None), np.random.Generator):
+        inner.rng = rng
+
+    seen: set[int] = set()
+
+    def _rebind(obj: Any) -> None:
+        if obj is None or id(obj) in seen:
+            return
+        seen.add(id(obj))
+        if isinstance(getattr(obj, "rng", None), np.random.Generator):
+            obj.rng = rng
+        samplers = getattr(obj, "samplers", None)
+        if isinstance(samplers, dict):
+            for child in samplers.values():
+                _rebind(child)
+        elif isinstance(samplers, (list, tuple)):
+            for child in samplers:
+                _rebind(child)
+
+    for attr in (
+        "placement_initializer",
+        "conditional_placement_initializer",
+        "conditional_placement_on_objects_initializer",
+        "object_property_initializers",
+    ):
+        val = getattr(inner, attr, None)
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                _rebind(item)
+        else:
+            _rebind(val)
+
+
 class SeededWorker:
-    """Thin proxy around a worker-side LIBERO env that re-seeds legacy RNGs on ``seed()``."""
+    """Thin proxy around a worker-side LIBERO env that re-seeds legacy and sampler RNGs."""
 
     def __init__(self, wrapped: Any) -> None:
         self.wrapped = wrapped
@@ -58,7 +108,9 @@ class SeededWorker:
 
     def seed(self, seed: int | np.integer) -> Any:
         seed_legacy_rngs(seed)
-        return self.wrapped.seed(seed)
+        result = self.wrapped.seed(seed)
+        seed_env_generators(self.wrapped, seed)
+        return result
 
 
 def deterministic_libero_class(base_class: type) -> type:
@@ -83,7 +135,9 @@ def deterministic_libero_class(base_class: type) -> type:
 
                 def wrapped(factory: Any = factory, seed: int = self.seed) -> Any:
                     seed_legacy_rngs(seed)
-                    return SeededWorker(factory())
+                    worker = factory()
+                    seed_env_generators(worker, seed)
+                    return SeededWorker(worker)
 
                 result.append(wrapped)
             return result
@@ -95,5 +149,6 @@ __all__ = [
     "RESET_PROTOCOL",
     "SeededWorker",
     "deterministic_libero_class",
+    "seed_env_generators",
     "seed_legacy_rngs",
 ]

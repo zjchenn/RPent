@@ -134,6 +134,49 @@ def test_deterministic_libero_class_wraps_factory_and_enforces_single_eval_guard
             bad.get_env_fns()
 
 
+def test_seed_env_generators_rebinds_robosuite15_sampler_rngs():
+    """Robosuite 1.5 placement samplers keep independent np.random.Generator instances."""
+    child_a = SimpleNamespace(rng=np.random.default_rng())
+    child_b = SimpleNamespace(rng=np.random.default_rng())
+    composite = SimpleNamespace(
+        rng=np.random.default_rng(),
+        samplers={"cabinet": child_a, "rack": child_b},
+    )
+    cond = SimpleNamespace(rng=np.random.default_rng())
+    inner = SimpleNamespace(
+        rng=np.random.default_rng(),
+        placement_initializer=composite,
+        conditional_placement_initializer=cond,
+        conditional_placement_on_objects_initializer=None,
+        object_property_initializers=[SimpleNamespace(rng=np.random.default_rng())],
+    )
+
+    class _FakeRobosuite15ControlEnv:
+        def __init__(self, env: Any) -> None:
+            self.env = env
+
+        def seed(self, seed: int) -> None:
+            # Mirrors liberopro ControlEnv.seed: only replaces inner.rng.
+            self.env.rng = np.random.default_rng(seed)
+
+    worker = SeededWorker(_FakeRobosuite15ControlEnv(inner))
+    worker.seed(0)
+    sample1 = (
+        float(child_a.rng.uniform(0.0, 1.0)),
+        float(child_b.rng.uniform(0.0, 1.0)),
+        float(cond.rng.uniform(0.0, 1.0)),
+    )
+    # Advance generators arbitrarily, then re-seed with 0.
+    _ = [child_a.rng.uniform() for _ in range(10)]
+    worker.seed(0)
+    sample2 = (
+        float(child_a.rng.uniform(0.0, 1.0)),
+        float(child_b.rng.uniform(0.0, 1.0)),
+        float(cond.rng.uniform(0.0, 1.0)),
+    )
+    assert sample1 == sample2
+
+
 def test_reset_seed_module_has_no_robots_imports():
     """Enforce #370 one-way boundary: components/sim must never import robots.*."""
     path = (

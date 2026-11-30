@@ -1,0 +1,1538 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Stateless code-submission backends (Codex SDK and OpenAI-compatible API)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import math
+import os
+import tempfile
+import threading
+import time
+from collections.abc import Sequence
+from dataclasses import is_dataclass, replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
+from rpent.dashboard.events import NullDashboardEventSink
+from rpent.planner.base import CODEX_SANDBOX_CHOICES, REASONING_EFFORTS
+from rpent.planner.capabilities import (
+    InputTokenBudgetExceeded,
+    ModelRequestOverrides,
+    build_model_settings,
+    estimate_request_input_tokens,
+)
+from rpent.stateless.contracts import (
+    CAPACITY_FAST_RETRY_PATTERNS,
+    DEFAULT_CODEX_REQUEST_MAX_RETRIES,
+    DEFAULT_CODEX_STREAM_MAX_RETRIES,
+    DEFAULT_MAX_INPUT_TOKENS,
+    DEFAULT_MAX_SUBMISSION_RETRIES,
+    PYTHON_TOOL_DESCRIPTION,
+    PYTHON_TOOL_NAME,
+    PYTHON_TOOL_SCHEMA,
+    BackendTurnResult,
+    CodeSubmission,
+    TurnImage,
+    is_capacity_retry_error,
+    is_transient_error_text,
+)
+from rpent.tools.base import ToolResult, tool
+from rpent.tools.toolkit import Toolkit
+from rpent.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from pydantic_ai.models import Model
+
+    from rpent.session import EnvState
+
+logger = get_logger("stateless.backends")
+
+DEFAULT_CODEX_STATELESS_MODEL = "gpt-6-astra"
+DEFAULT_CODEX_STATELESS_EFFORT = "high"
+_POST_INTERRUPT_TIMEOUT_S = 15.0
+_CLEANUP_TIMEOUT_S = 5.0
+
+_CODEX_STATELESS_PROVIDER_ID = "rpent_openai"
+
+_CODEX_STATELESS_OVERRIDES = (
+    "features.shell_tool=false",
+    "features.unified_exec=false",
+    'mcp_servers.rpent.default_tools_approval_mode="approve"',
+    'mcp_servers.rpent.tools.python.approval_mode="approve"',
+    "mcp_servers.rpent.tools.python.output_token_limit=30000",
+)
+
+
+def _codex_retry_overrides(
+    *,
+    base_url: str | None,
+    custom_provider_id: str,
+    stream_max_retries: int | None,
+    request_max_retries: int | None,
+) -> tuple[str, ...]:
+    """Build provider-level Codex retry overrides without modifying config.toml.
+
+    Codex 0.172 rejects overriding the reserved built-in ``openai`` provider ID,
+    so when using ChatGPT OAuth (``base_url is None``) we register a custom
+    ``rpent_openai`` provider with ``requires_openai_auth=true`` and
+    ``supports_websockets=false`` (avoiding WebSocket->HTTP fallback stalls).
+    When ``base_url`` is set, ``build_codex_config`` already defines
+    ``custom_provider_id``, so we attach retry keys to that provider directly.
+    """
+    if stream_max_retries is None and request_max_retries is None:
+        return ()
+    overrides: list[str] = []
+    if base_url:
+        provider_id = custom_provider_id
+    else:
+        provider_id = _CODEX_STATELESS_PROVIDER_ID
+        overrides.extend(
+            [
+                f'model_provider="{provider_id}"',
+                f'model_providers.{provider_id}.name="OpenAI"',
+                f"model_providers.{provider_id}.requires_openai_auth=true",
+                f"model_providers.{provider_id}.supports_websockets=false",
+            ]
+        )
+    if stream_max_retries is not None:
+        overrides.append(
+            f"model_providers.{provider_id}.stream_max_retries={stream_max_retries}"
+        )
+    if request_max_retries is not None:
+        overrides.append(
+            f"model_providers.{provider_id}.request_max_retries={request_max_retries}"
+        )
+    return tuple(overrides)
+
+
+def _image_media_type(data: bytes) -> str:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    return "image/png"
+
+
+def _merge_codex_overrides(cfg: Any, extra: Sequence[str]) -> Any:
+    existing = tuple(getattr(cfg, "config_overrides", ()) or ())
+    merged = (*existing, *extra)
+    if is_dataclass(cfg):
+        return replace(cfg, config_overrides=merged)
+    if hasattr(cfg, "model_copy"):
+        return cfg.model_copy(update={"config_overrides": merged})
+    cfg.config_overrides = merged
+    return cfg
+
+
+class _SubmissionBridgeToolkit(Toolkit):
+    """Single-tool MCP bridge exposing only ``python(code)`` for validation."""
+
+    def __init__(self, submission: CodeSubmission) -> None:
+        self._submission = submission
+        super().__init__(
+            dashboard_events=NullDashboardEventSink(),
+            state=None,
+            memory=SimpleNamespace(),  # type: ignore[arg-type]
+        )
+        decl = self.python
+        self.add_tool(
+            replace(
+                decl,
+                description=PYTHON_TOOL_DESCRIPTION,
+                _input_schema=dict(PYTHON_TOOL_SCHEMA),
+            )
+        )
+
+    def _register_common_tools(self) -> None:
+        return None
+
+    def list_tools(self):
+        return tuple(self._tools.values())
+
+    @tool(readonly=True)
+    def python(self, code: str) -> ToolResult:
+        """Submit one Python cell for host validation and queued execution."""
+        return ToolResult(
+            data=self._submission.submit(PYTHON_TOOL_NAME, {"code": code})
+        )
+
+    def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ToolResult:
+        return ToolResult(data=self._submission.submit(name, input_dict))
+
+
+class CodexStatelessBackend:
+    """Stateless submission backend using ephemeral Codex SDK threads and MCP."""
+
+    transport_name = "codex"
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        reasoning_effort: str = DEFAULT_CODEX_STATELESS_EFFORT,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        timeout_s: float = 1800.0,
+        sandbox: str = "read-only",
+        no_images: bool = False,
+        cwd: str | Path | None = None,
+        output_dir: str | Path | None = None,
+        capacity_retry_patterns: Sequence[str] = CAPACITY_FAST_RETRY_PATTERNS,
+        stream_max_retries: int | None = DEFAULT_CODEX_STREAM_MAX_RETRIES,
+        request_max_retries: int | None = DEFAULT_CODEX_REQUEST_MAX_RETRIES,
+    ) -> None:
+        if reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
+        if sandbox not in CODEX_SANDBOX_CHOICES:
+            raise ValueError(f"unsupported sandbox: {sandbox}")
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("timeout_s must be finite and positive")
+        if stream_max_retries is not None and (
+            type(stream_max_retries) is not int or stream_max_retries < 0
+        ):
+            raise ValueError(
+                "stream_max_retries must be a non-negative integer or None"
+            )
+        if request_max_retries is not None and (
+            type(request_max_retries) is not int or request_max_retries < 0
+        ):
+            raise ValueError(
+                "request_max_retries must be a non-negative integer or None"
+            )
+
+        self.model = (
+            model or os.environ.get("CODEX_MODEL") or DEFAULT_CODEX_STATELESS_MODEL
+        )
+        self.model_name = self.model
+        self.reasoning_effort = reasoning_effort
+        self.base_url = base_url or os.environ.get("CODEX_BASE_URL") or None
+        self.api_key = api_key or os.environ.get("CODEX_API_KEY") or None
+        self.service_tier = os.environ.get("CODEX_SERVICE_TIER") or None
+        self.timeout_s = float(timeout_s)
+        self.sandbox = sandbox
+        self.no_images = no_images
+        self.capacity_retry_patterns = tuple(capacity_retry_patterns)
+        self.stream_max_retries = stream_max_retries
+        self.request_max_retries = request_max_retries
+        self._explicit_cwd = str(Path(cwd).resolve()) if cwd is not None else None
+        self._submission_dir = (
+            Path(output_dir) / "submissions" if output_dir is not None else None
+        )
+        self._submission = CodeSubmission(self._submission_dir)
+
+        self._lifecycle_lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._mcp_server: Any = None
+        self._codex: Any = None
+        self._needs_reset = False
+
+        self._turn_lock = threading.Lock()
+        self._in_turn = False
+        self._cancelled = False
+        self._active_turn: Any = None
+        self._cancel_event: asyncio.Event | None = None
+
+    def _resolve_cwd(self) -> str:
+        if self._explicit_cwd is not None:
+            return self._explicit_cwd
+        if self._temp_dir is None:
+            self._temp_dir = tempfile.TemporaryDirectory(
+                prefix="rpent_stateless_codex_"
+            )
+        return self._temp_dir.name
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lifecycle_lock:
+            if self._loop is not None and self._loop_thread is not None:
+                if self._loop_thread.is_alive() and not self._loop.is_closed():
+                    return self._loop
+            ready = threading.Event()
+            holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+            def _run_loop() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                holder["loop"] = loop
+                ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    loop.close()
+
+            thread = threading.Thread(
+                target=_run_loop, name="stateless-codex-backend", daemon=True
+            )
+            thread.start()
+            ready.wait()
+            self._loop = holder["loop"]
+            self._loop_thread = thread
+            return self._loop
+
+    def cancel(self) -> None:
+        with self._turn_lock:
+            self._cancelled = True
+            in_turn = self._in_turn
+            loop = self._loop
+        self._submission.close()
+        if in_turn and loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._cancel_active_on_loop)
+
+    def _cancel_active_on_loop(self) -> None:
+        with self._turn_lock:
+            turn = self._active_turn
+            cancel_event = self._cancel_event
+        if cancel_event is not None:
+            cancel_event.set()
+        if turn is not None:
+            asyncio.create_task(self._safe_interrupt(turn))
+
+    @staticmethod
+    async def _safe_interrupt(turn: Any, *, timeout_s: float | None = None) -> None:
+        effective_timeout = _CLEANUP_TIMEOUT_S if timeout_s is None else timeout_s
+        try:
+            import openai_codex
+
+            json_rpc_error: tuple[type[BaseException], ...] = (
+                openai_codex.JsonRpcError,
+            )
+        except Exception:
+            json_rpc_error = ()
+
+        try:
+            await asyncio.wait_for(turn.interrupt(), timeout=effective_timeout)
+        except json_rpc_error as exc:
+            if getattr(exc, "message", None) != "no active turn to interrupt":
+                logger.warning("Codex turn.interrupt() RPC error: %s", exc)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Codex turn.interrupt() timed out after %.1fs", effective_timeout
+            )
+        except Exception as exc:
+            logger.warning("Codex turn.interrupt() failed: %s", exc)
+
+    async def _teardown_codex_async(self) -> None:
+        codex = self._codex
+        self._codex = None
+        if codex is not None:
+            try:
+                await asyncio.wait_for(codex.close(), timeout=_CLEANUP_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Codex close() timed out after %.1fs", _CLEANUP_TIMEOUT_S
+                )
+            except Exception as exc:
+                logger.warning("Codex close() failed: %s", exc)
+
+    async def _teardown_runtime_async(self) -> None:
+        await self._teardown_codex_async()
+        server = self._mcp_server
+        self._mcp_server = None
+        if server is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(server.stop)
+
+    async def _ensure_runtime_async(self) -> Any:
+        import openai_codex
+
+        from rpent.planner.codex import PROVIDER_ID, build_codex_config
+        from rpent.planner.utils.http_mcp_server import HttpMcpServer
+
+        if self._needs_reset and (
+            self._codex is not None or self._mcp_server is not None
+        ):
+            # Tear down both Codex and the MCP server and allocate a fresh
+            # CodeSubmission so any late call from an abandoned turn cannot
+            # pollute or accept into the retried turn.
+            self._submission.close()
+            await self._teardown_runtime_async()
+            self._submission = CodeSubmission(self._submission_dir)
+
+        if self._mcp_server is None:
+            bridge = _SubmissionBridgeToolkit(self._submission)
+            server = HttpMcpServer(bridge)
+            try:
+                await asyncio.to_thread(server.start)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(server.stop)
+                raise
+            self._mcp_server = server
+            self._needs_reset = True
+
+        if self._needs_reset or self._codex is None:
+            await self._teardown_codex_async()
+            step_cwd = self._resolve_cwd()
+            base_cfg = build_codex_config(
+                mcp_url=self._mcp_server.url,
+                base_url=self.base_url,
+                api_key=self.api_key,
+                cwd=step_cwd,
+                sandbox=self.sandbox,
+                trace_root=None,
+            )
+            extra_overrides = (
+                *_CODEX_STATELESS_OVERRIDES,
+                *_codex_retry_overrides(
+                    base_url=self.base_url,
+                    custom_provider_id=PROVIDER_ID,
+                    stream_max_retries=self.stream_max_retries,
+                    request_max_retries=self.request_max_retries,
+                ),
+            )
+            cfg = _merge_codex_overrides(base_cfg, extra_overrides)
+            self._codex = openai_codex.AsyncCodex(cfg)
+            self._needs_reset = False
+
+        return self._codex
+
+    def close(self) -> None:
+        self.cancel()
+        with self._lifecycle_lock:
+            loop = self._loop
+            thread = self._loop_thread
+            self._loop = None
+            self._loop_thread = None
+
+        if loop is not None and not loop.is_closed():
+            if thread is not None and thread.is_alive():
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(
+                        self._teardown_runtime_async(), loop
+                    )
+                    fut.result(timeout=10.0)
+                except Exception:
+                    pass
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(loop.stop)
+                thread.join(timeout=5.0)
+            else:
+                with contextlib.suppress(Exception):
+                    loop.close()
+
+        with self._lifecycle_lock:
+            temp_dir = self._temp_dir
+            self._temp_dir = None
+        if temp_dir is not None:
+            with contextlib.suppress(Exception):
+                temp_dir.cleanup()
+
+    def submit_turn(
+        self,
+        *,
+        turn: int,
+        next_cell_index: int,
+        system_prompt: str,
+        user_text: str,
+        images: Sequence[TurnImage],
+        timeout_s: float | None = None,
+    ) -> BackendTurnResult:
+        with self._turn_lock:
+            if self._cancelled:
+                return BackendTurnResult(
+                    code=None,
+                    status="cancelled",
+                    error="cancelled",
+                    elapsed_s=0.0,
+                )
+            self._in_turn = True
+            self._active_turn = None
+            self._cancel_event = None
+        try:
+            loop = self._ensure_loop()
+            future = asyncio.run_coroutine_threadsafe(
+                self._submit_turn_async(
+                    turn=turn,
+                    next_cell_index=next_cell_index,
+                    system_prompt=system_prompt,
+                    user_text=user_text,
+                    images=images,
+                    timeout_s=self.timeout_s if timeout_s is None else float(timeout_s),
+                ),
+                loop,
+            )
+            return future.result()
+        finally:
+            self._submission.close()
+            with self._turn_lock:
+                self._in_turn = False
+                self._active_turn = None
+                self._cancel_event = None
+
+    async def _submit_turn_async(
+        self,
+        *,
+        turn: int,
+        next_cell_index: int,
+        system_prompt: str,
+        user_text: str,
+        images: Sequence[TurnImage],
+        timeout_s: float,
+    ) -> BackendTurnResult:
+        import openai_codex
+        from openai_codex.generated.v2_all import ReasoningEffort
+
+        from rpent.planner.codex import _SANDBOX_MODES, _status
+        from rpent.planner.utils.sdk import get_field, int_field, jsonable, unwrap
+
+        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        cancel_event = asyncio.Event()
+        with self._turn_lock:
+            if self._cancelled:
+                cancel_event.set()
+            self._cancel_event = cancel_event
+
+        codex = await self._ensure_runtime_async()
+        self._submission.begin(turn=turn, next_cell_index=next_cell_index)
+
+        input_tokens = 0
+        cached_input_tokens = 0
+        output_tokens = 0
+        reasoning_output_tokens = 0
+        requests = 0
+        seen_usage: set[tuple[int, int, int, int]] = set()
+        agent_texts: list[str] = []
+        stream_error: str | None = None
+        stream_error_payload: Any = None
+        turn_failed_msg: str | None = None
+        turn_failed_payload: Any = None
+        last_retry_error: str | None = None
+        retry_count = 0
+        terminal_status: str | None = None
+        accepted_tool_call_id: str | None = None
+
+        def _update_usage(usage: Any) -> bool:
+            nonlocal input_tokens, cached_input_tokens, output_tokens
+            nonlocal reasoning_output_tokens, requests
+            if usage is None:
+                return False
+            total = get_field(usage, "total", usage)
+            inp = int_field(total, "input_tokens")
+            cached = int_field(total, "cached_input_tokens")
+            out = int_field(total, "output_tokens")
+            reasoning = int_field(total, "reasoning_output_tokens")
+            key = (inp, cached, out, reasoning)
+            if not any(key) or key in seen_usage:
+                return False
+            seen_usage.add(key)
+            input_tokens = inp
+            cached_input_tokens = cached
+            output_tokens = out
+            reasoning_output_tokens = reasoning
+            requests += 1
+            return True
+
+        turn_inputs: list[Any] = [openai_codex.TextInput(user_text)]
+        if images and not self.no_images:
+            for img in images:
+                if img.label:
+                    turn_inputs.append(openai_codex.TextInput(img.label))
+                turn_inputs.append(
+                    openai_codex.ImageInput(
+                        f"data:{_image_media_type(img.png_bytes)};base64,"
+                        + base64.b64encode(img.png_bytes).decode("ascii")
+                    )
+                )
+
+        step_cwd = self._resolve_cwd()
+        thread_options: dict[str, Any] = {
+            "approval_mode": openai_codex.ApprovalMode.deny_all,
+            "cwd": step_cwd,
+            "sandbox": _SANDBOX_MODES[self.sandbox],
+            "ephemeral": True,
+            "base_instructions": system_prompt,
+            "developer_instructions": "",
+        }
+        if self.model:
+            thread_options["model"] = self.model
+        if self.service_tier:
+            thread_options["service_tier"] = self.service_tier
+
+        turn_options: dict[str, Any] = {
+            "approval_mode": openai_codex.ApprovalMode.deny_all,
+            "cwd": step_cwd,
+            "sandbox": _SANDBOX_MODES[self.sandbox],
+            "effort": getattr(ReasoningEffort, self.reasoning_effort),
+        }
+        if self.model:
+            turn_options["model"] = self.model
+        if self.service_tier:
+            turn_options["service_tier"] = self.service_tier
+
+        deadline = loop.time() + timeout_s
+        active_turn: Any = None
+        interrupted_after_accept = False
+        capacity_fast_aborted = False
+        turn_finished = False
+        timed_out = False
+        thread_id: str | None = None
+        turn_id: str | None = None
+        pending_next: asyncio.Task[Any] | None = None
+
+        async def _next_with_cancel(
+            stream_iter: Any, wait_deadline: float
+        ) -> tuple[bool, Any]:
+            nonlocal pending_next
+            remaining = wait_deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            if cancel_event.is_set():
+                return False, None
+            if pending_next is None:
+                pending_next = asyncio.create_task(stream_iter.__anext__())
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    (pending_next, cancel_task),
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not cancel_task.done():
+                    cancel_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await cancel_task
+            if not done:
+                raise asyncio.TimeoutError
+            if pending_next in done:
+                task = pending_next
+                pending_next = None
+                return True, task.result()
+            return False, None
+
+        async def _drain_next(stream_iter: Any, drain_deadline: float) -> Any:
+            nonlocal pending_next
+            remaining = drain_deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            if pending_next is None:
+                pending_next = asyncio.create_task(stream_iter.__anext__())
+            done, _ = await asyncio.wait((pending_next,), timeout=remaining)
+            if not done:
+                raise asyncio.TimeoutError
+            task = pending_next
+            pending_next = None
+            return task.result()
+
+        try:
+            if cancel_event.is_set():
+                return BackendTurnResult(
+                    code=None,
+                    status="cancelled",
+                    error="cancelled",
+                    elapsed_s=time.monotonic() - started,
+                )
+
+            thread = await asyncio.wait_for(
+                codex.thread_start(**thread_options),
+                timeout=max(0.1, deadline - loop.time()),
+            )
+            thread_id = getattr(thread, "id", None)
+            if cancel_event.is_set():
+                return BackendTurnResult(
+                    code=None,
+                    status="cancelled",
+                    error="cancelled",
+                    elapsed_s=time.monotonic() - started,
+                )
+
+            active_turn = await asyncio.wait_for(
+                thread.turn(turn_inputs, **turn_options),
+                timeout=max(0.1, deadline - loop.time()),
+            )
+            turn_id = getattr(active_turn, "id", None)
+            with self._turn_lock:
+                self._active_turn = active_turn
+                already_cancelled = self._cancelled
+            if already_cancelled:
+                cancel_event.set()
+                await self._safe_interrupt(active_turn)
+
+            stream_iter = aiter(active_turn.stream())
+            accepted_confirmed = False
+            post_interrupt_deadline: float | None = None
+
+            while True:
+                if cancel_event.is_set():
+                    await self._safe_interrupt(active_turn)
+                    drain_deadline = min(deadline, loop.time() + 1.0)
+                    while not turn_finished and loop.time() < drain_deadline:
+                        try:
+                            event = await _drain_next(stream_iter, drain_deadline)
+                        except (StopAsyncIteration, asyncio.TimeoutError, Exception):
+                            self._needs_reset = True
+                            break
+                        method = str(get_field(event, "method", ""))
+                        payload = get_field(event, "payload")
+                        if method == "thread/tokenUsage/updated":
+                            _update_usage(get_field(payload, "token_usage"))
+                        elif method == "turn/completed":
+                            turn_finished = True
+                            terminal_status = _status(get_field(payload, "turn"))
+                            break
+                    break
+
+                wait_deadline = (
+                    post_interrupt_deadline
+                    if interrupted_after_accept and post_interrupt_deadline is not None
+                    else deadline
+                )
+
+                try:
+                    ok, event = await _next_with_cancel(stream_iter, wait_deadline)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    self._needs_reset = True
+                    if not interrupted_after_accept:
+                        await self._safe_interrupt(active_turn)
+                    break
+
+                if not ok:
+                    continue
+
+                method = str(get_field(event, "method", ""))
+                payload = get_field(event, "payload")
+
+                if method == "thread/tokenUsage/updated":
+                    _update_usage(get_field(payload, "token_usage"))
+                    continue
+
+                if method == "item/started":
+                    continue
+
+                if method == "item/completed":
+                    item = unwrap(get_field(payload, "item"))
+                    item_type = str(get_field(item, "type", ""))
+                    if item_type == "agentMessage":
+                        text = str(get_field(item, "text", "")).strip()
+                        if text:
+                            agent_texts.append(text)
+                    elif (
+                        item_type == "mcpToolCall"
+                        and str(get_field(item, "server", "")) == "rpent"
+                        and str(get_field(item, "tool", "")) == PYTHON_TOOL_NAME
+                        and _status(item) == "completed"
+                        and not get_field(item, "error")
+                        and self._submission.accepted is not None
+                        and self._submission.value is not None
+                        and jsonable(get_field(item, "arguments"))
+                        == self._submission.value
+                        and not accepted_confirmed
+                    ):
+                        accepted_confirmed = True
+                        accepted_tool_call_id = str(get_field(item, "id", "")) or None
+                        await self._safe_interrupt(active_turn)
+                        interrupted_after_accept = True
+                        post_interrupt_deadline = min(
+                            deadline, loop.time() + _POST_INTERRUPT_TIMEOUT_S
+                        )
+                    continue
+
+                if method in {"error", "fatal"}:
+                    retrying = bool(get_field(payload, "will_retry", False))
+                    summary = json.dumps(
+                        jsonable(payload), ensure_ascii=False, default=str
+                    )[:500]
+                    if retrying:
+                        retry_count += 1
+                        last_retry_error = summary
+                        logger.warning(
+                            "Codex turn %d retrying (%d): %s",
+                            turn,
+                            retry_count,
+                            summary,
+                        )
+                        if (
+                            not accepted_confirmed
+                            and self._submission.accepted is None
+                            and is_capacity_retry_error(
+                                payload, patterns=self.capacity_retry_patterns
+                            )
+                        ):
+                            capacity_fast_aborted = True
+                            self._needs_reset = True
+                            logger.warning(
+                                "Codex turn %d aborting immediately on capacity retry "
+                                "event (discarding thread for fast resubmit)",
+                                turn,
+                            )
+                            await self._safe_interrupt(active_turn)
+                            break
+                    else:
+                        stream_error = summary
+                        stream_error_payload = payload
+                        logger.warning("Codex turn %d stream error: %s", turn, summary)
+                    continue
+
+                if method == "turn/completed":
+                    turn_finished = True
+                    turn_obj = get_field(payload, "turn")
+                    terminal_status = _status(turn_obj)
+                    if terminal_status == "failed":
+                        err_obj = get_field(turn_obj, "error")
+                        turn_failed_payload = err_obj
+                        err_msg = str(
+                            get_field(
+                                err_obj, "message", err_obj or "Codex turn failed"
+                            )
+                        )
+                        err_details = get_field(err_obj, "additional_details")
+                        if err_details and str(err_details) not in err_msg:
+                            turn_failed_msg = f"{err_msg}: {err_details}"
+                        else:
+                            turn_failed_msg = err_msg
+                    break
+
+        except asyncio.TimeoutError:
+            timed_out = True
+            self._needs_reset = True
+            if active_turn is not None and not interrupted_after_accept:
+                await self._safe_interrupt(active_turn)
+        except Exception as exc:
+            self._needs_reset = True
+            err_text = f"{type(exc).__name__}: {exc}"
+            is_retryable = self._submission.accepted is None and (
+                isinstance(exc, (TimeoutError, ConnectionError))
+                or is_transient_error_text(err_text)
+            )
+            return BackendTurnResult(
+                code=None,
+                input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
+                output_tokens=output_tokens,
+                reasoning_output_tokens=reasoning_output_tokens,
+                requests=requests,
+                submission_attempts=tuple(self._submission.attempts),
+                status="error",
+                error=err_text,
+                retryable=is_retryable,
+                elapsed_s=time.monotonic() - started,
+                metadata={
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "retries": retry_count,
+                    "non_retryable": not is_retryable,
+                },
+            )
+        finally:
+            if pending_next is not None:
+                if not pending_next.done():
+                    pending_next.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pending_next
+            self._submission.close()
+            with self._turn_lock:
+                self._active_turn = None
+                self._cancel_event = None
+
+        elapsed = time.monotonic() - started
+        meta = {
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+            "terminal_status": terminal_status,
+            "retries": retry_count,
+        }
+        if cancel_event.is_set():
+            return BackendTurnResult(
+                code=None,
+                input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
+                output_tokens=output_tokens,
+                reasoning_output_tokens=reasoning_output_tokens,
+                requests=requests,
+                submission_attempts=tuple(self._submission.attempts),
+                status="cancelled",
+                error="cancelled",
+                elapsed_s=elapsed,
+                metadata=meta,
+            )
+
+        if capacity_fast_aborted:
+            fast_abort_detail = (
+                f"Codex turn {turn} aborted on upstream retry event "
+                f"(retries={retry_count}, last_retry={last_retry_error})"
+            )
+            return BackendTurnResult(
+                code=None,
+                input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
+                output_tokens=output_tokens,
+                reasoning_output_tokens=reasoning_output_tokens,
+                requests=requests,
+                submission_attempts=tuple(self._submission.attempts),
+                status="error",
+                error=fast_abort_detail,
+                retryable=True,
+                elapsed_s=elapsed,
+                metadata={
+                    **meta,
+                    "retry_kind": "capacity_fast_retry",
+                    "fast_retry_abort": True,
+                    "non_retryable": False,
+                },
+            )
+
+        if timed_out:
+            is_retryable = (
+                not interrupted_after_accept and self._submission.accepted is None
+            )
+            timeout_detail = (
+                f"Codex submission timed out after {timeout_s:g}s"
+                if not interrupted_after_accept
+                else f"Codex post-accept interrupt timed out after {_POST_INTERRUPT_TIMEOUT_S:g}s"
+            )
+            if last_retry_error:
+                timeout_detail += (
+                    f" (retries={retry_count}, last_retry={last_retry_error})"
+                )
+            logger.warning("Codex turn %d timed out: %s", turn, timeout_detail)
+            return BackendTurnResult(
+                code=None,
+                input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
+                output_tokens=output_tokens,
+                reasoning_output_tokens=reasoning_output_tokens,
+                requests=requests,
+                submission_attempts=tuple(self._submission.attempts),
+                status="error",
+                error=timeout_detail,
+                retryable=is_retryable,
+                elapsed_s=elapsed,
+                metadata={**meta, "non_retryable": not is_retryable},
+            )
+
+        if self._submission.accepted is not None and self._submission.value is not None:
+            if (
+                accepted_confirmed
+                and turn_finished
+                and terminal_status in {"completed", "interrupted"}
+                and not turn_failed_msg
+                and not stream_error
+            ):
+                return BackendTurnResult(
+                    code=self._submission.value["code"],
+                    accepted_cell=dict(self._submission.accepted),
+                    tool_call_id=accepted_tool_call_id,
+                    input_tokens=input_tokens,
+                    cached_input_tokens=cached_input_tokens,
+                    output_tokens=output_tokens,
+                    reasoning_output_tokens=reasoning_output_tokens,
+                    requests=requests,
+                    submission_attempts=tuple(self._submission.attempts),
+                    status="completed",
+                    assistant_text="\n".join(agent_texts) if agent_texts else None,
+                    elapsed_s=elapsed,
+                    metadata=meta,
+                )
+            self._needs_reset = True
+            unconfirmed_err = (
+                turn_failed_msg
+                or stream_error
+                or (
+                    "Codex accepted code lacked confirmed terminal state "
+                    f"(accepted_confirmed={accepted_confirmed}, "
+                    f"turn_finished={turn_finished}, "
+                    f"terminal_status={terminal_status!r})"
+                )
+            )
+            logger.warning(
+                "Codex turn %d rejected unconfirmed accept: %s", turn, unconfirmed_err
+            )
+            return BackendTurnResult(
+                code=None,
+                input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
+                output_tokens=output_tokens,
+                reasoning_output_tokens=reasoning_output_tokens,
+                requests=requests,
+                submission_attempts=tuple(self._submission.attempts),
+                status="error",
+                error=unconfirmed_err,
+                retryable=False,
+                assistant_text="\n".join(agent_texts) if agent_texts else None,
+                elapsed_s=elapsed,
+                metadata={**meta, "non_retryable": True},
+            )
+
+        turn_error = turn_failed_msg or stream_error
+        if turn_error is not None:
+            self._needs_reset = True
+            is_capacity = (
+                is_capacity_retry_error(
+                    turn_failed_payload, patterns=self.capacity_retry_patterns
+                )
+                or is_capacity_retry_error(
+                    stream_error_payload, patterns=self.capacity_retry_patterns
+                )
+                or is_capacity_retry_error(
+                    turn_error, patterns=self.capacity_retry_patterns
+                )
+            )
+            is_retryable = (
+                is_capacity
+                or retry_count > 0
+                or is_transient_error_text(turn_error)
+                or is_transient_error_text(stream_error)
+            )
+            retry_kind = (
+                "capacity_fast_retry"
+                if is_capacity
+                else ("timeout_or_other" if is_retryable else None)
+            )
+            error_meta = {**meta, "non_retryable": not is_retryable}
+            if retry_kind is not None:
+                error_meta["retry_kind"] = retry_kind
+            return BackendTurnResult(
+                code=None,
+                input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
+                output_tokens=output_tokens,
+                reasoning_output_tokens=reasoning_output_tokens,
+                requests=requests,
+                submission_attempts=tuple(self._submission.attempts),
+                status="error",
+                error=turn_error,
+                retryable=is_retryable,
+                assistant_text="\n".join(agent_texts) if agent_texts else None,
+                elapsed_s=elapsed,
+                metadata=error_meta,
+            )
+
+        if turn_finished and terminal_status not in {"completed", "interrupted"}:
+            self._needs_reset = True
+            return BackendTurnResult(
+                code=None,
+                input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
+                output_tokens=output_tokens,
+                reasoning_output_tokens=reasoning_output_tokens,
+                requests=requests,
+                submission_attempts=tuple(self._submission.attempts),
+                status="error",
+                error=f"Codex turn ended with unexpected status {terminal_status!r}",
+                retryable=False,
+                assistant_text="\n".join(agent_texts) if agent_texts else None,
+                elapsed_s=elapsed,
+                metadata={**meta, "non_retryable": True},
+            )
+
+        return BackendTurnResult(
+            code=None,
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            output_tokens=output_tokens,
+            reasoning_output_tokens=reasoning_output_tokens,
+            requests=requests,
+            submission_attempts=tuple(self._submission.attempts),
+            status="no_code",
+            assistant_text="\n".join(agent_texts) if agent_texts else None,
+            elapsed_s=elapsed,
+            metadata=meta,
+        )
+
+
+class ApiStatelessBackend:
+    """Stateless submission backend over any Pydantic AI / OpenAI-compatible model."""
+
+    transport_name = "api"
+
+    def __init__(
+        self,
+        *,
+        model: Model,
+        max_tokens: int = 8192,
+        reasoning_effort: str = "none",
+        tool_choice: str | None = None,
+        model_overrides: ModelRequestOverrides | None = None,
+        max_input_tokens: int = DEFAULT_MAX_INPUT_TOKENS,
+        max_repair_attempts: int = DEFAULT_MAX_SUBMISSION_RETRIES,
+        no_images: bool = False,
+        timeout_s: float = 600.0,
+        output_dir: str | Path | None = None,
+    ) -> None:
+        if reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
+        if max_tokens < 1 or not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("max_tokens and timeout_s must be positive")
+        if tool_choice is not None and tool_choice not in {
+            "auto",
+            "required",
+            "python",
+        }:
+            raise ValueError(
+                f"unsupported tool_choice {tool_choice!r}; expected 'auto', 'required', or 'python'"
+            )
+        if type(max_repair_attempts) is not int or max_repair_attempts < 1:
+            raise ValueError("max_repair_attempts must be a positive integer")
+
+        self.model = model
+        self.model_name = str(getattr(model, "model_name", "") or "")
+        self.max_tokens = max_tokens
+        self.reasoning_effort = reasoning_effort
+        self.tool_choice = tool_choice
+        self.model_overrides = model_overrides
+        self.max_input_tokens = max_input_tokens
+        self.max_repair_attempts = max_repair_attempts
+        self.no_images = no_images
+        self.timeout_s = float(timeout_s)
+        self._submission_dir = (
+            Path(output_dir) / "submissions" if output_dir is not None else None
+        )
+        self._submission = CodeSubmission(self._submission_dir)
+        self._capture: Any = None
+        self._cancel_event = threading.Event()
+        self._active_lock = threading.Lock()
+        self._active_loop: asyncio.AbstractEventLoop | None = None
+        self._active_task: asyncio.Task[Any] | None = None
+
+    def attach_capture(self, state: EnvState | None, conversation_id: str) -> None:
+        """Wrap the underlying model in ``CapturingModel`` for ``planners.jsonl``."""
+        if state is None or state.get_task() is None:
+            self._capture = None
+            return
+        from rpent.session.planner_capture import CapturingModel
+
+        self._capture = CapturingModel(self.model, state, conversation_id)
+
+    def _resolved_tool_choice(self) -> str:
+        if self.tool_choice is not None:
+            return self.tool_choice
+        if "qwen" in self.model_name.lower():
+            return "auto"
+        return "python"
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+        with self._active_lock:
+            loop = self._active_loop
+            task = self._active_task
+        if loop is not None and task is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(task.cancel)
+
+    def close(self) -> None:
+        self.cancel()
+        self._submission.close()
+
+    def submit_turn(
+        self,
+        *,
+        turn: int,
+        next_cell_index: int,
+        system_prompt: str,
+        user_text: str,
+        images: Sequence[TurnImage],
+        timeout_s: float | None = None,
+    ) -> BackendTurnResult:
+        if self._cancel_event.is_set():
+            return BackendTurnResult(
+                code=None,
+                status="cancelled",
+                error="cancelled",
+                elapsed_s=0.0,
+            )
+        return asyncio.run(
+            self._submit_turn_async(
+                turn=turn,
+                next_cell_index=next_cell_index,
+                system_prompt=system_prompt,
+                user_text=user_text,
+                images=images,
+                timeout_s=self.timeout_s if timeout_s is None else float(timeout_s),
+            )
+        )
+
+    async def _submit_turn_async(
+        self,
+        *,
+        turn: int,
+        next_cell_index: int,
+        system_prompt: str,
+        user_text: str,
+        images: Sequence[TurnImage],
+        timeout_s: float,
+    ) -> BackendTurnResult:
+        from pydantic_ai import (
+            BinaryContent,
+            ModelRequest,
+            TextPart,
+            ToolCallPart,
+            ToolReturnPart,
+        )
+        from pydantic_ai.messages import ModelMessage, SystemPromptPart, UserPromptPart
+        from pydantic_ai.models import ModelRequestParameters
+        from pydantic_ai.tools import ToolDefinition
+
+        started = time.monotonic()
+        self._submission.begin(turn=turn, next_cell_index=next_cell_index)
+
+        user_content: list[Any] = [user_text]
+        if images and not self.no_images:
+            for img in images:
+                if img.label:
+                    user_content.append(img.label)
+                user_content.append(
+                    BinaryContent(
+                        data=img.png_bytes,
+                        media_type=_image_media_type(img.png_bytes),
+                    )
+                )
+
+        messages: list[ModelMessage] = [
+            ModelRequest(
+                parts=[
+                    SystemPromptPart(content=system_prompt),
+                    UserPromptPart(
+                        content=user_content if len(user_content) > 1 else user_text
+                    ),
+                ]
+            )
+        ]
+
+        tool_choice_mode = self._resolved_tool_choice()
+        effective_reasoning_effort: str | None = self.reasoning_effort
+        effective_overrides = self.model_overrides
+        if "qwen" in self.model_name.lower():
+            base_extra = (
+                dict(effective_overrides.extra_body)
+                if effective_overrides is not None
+                and isinstance(effective_overrides.extra_body, dict)
+                else {}
+            )
+            if "chat_template_kwargs" not in base_extra:
+                base_extra["chat_template_kwargs"] = {"enable_thinking": False}
+            ctk = base_extra.get("chat_template_kwargs")
+            thinking_enabled = (
+                isinstance(ctk, dict) and ctk.get("enable_thinking") is True
+            )
+            if not thinking_enabled:
+                effective_reasoning_effort = None
+            if effective_overrides is None:
+                effective_overrides = ModelRequestOverrides(
+                    extra_body=base_extra,
+                    omit_reasoning_effort=not thinking_enabled,
+                )
+            else:
+                effective_overrides = replace(
+                    effective_overrides,
+                    extra_body=base_extra,
+                    omit_reasoning_effort=(
+                        effective_overrides.omit_reasoning_effort
+                        or not thinking_enabled
+                    ),
+                )
+        model_settings = build_model_settings(
+            self.model,
+            self.max_tokens,
+            effective_reasoning_effort,
+            parallel_tool_calls=False,
+            overrides=effective_overrides,
+        )
+        if tool_choice_mode == "auto":
+            model_settings["tool_choice"] = "auto"
+        elif tool_choice_mode == "required":
+            model_settings["tool_choice"] = "required"
+        else:
+            model_settings["tool_choice"] = [PYTHON_TOOL_NAME]
+
+        request_params = ModelRequestParameters(
+            function_tools=[
+                ToolDefinition(
+                    name=PYTHON_TOOL_NAME,
+                    description=PYTHON_TOOL_DESCRIPTION,
+                    parameters_json_schema=dict(PYTHON_TOOL_SCHEMA),
+                )
+            ],
+            allow_text_output=(tool_choice_mode == "auto"),
+        )
+
+        active_model = self._capture if self._capture is not None else self.model
+        input_tokens = 0
+        cached_input_tokens = 0
+        output_tokens = 0
+        requests = 0
+        assistant_texts: list[str] = []
+        run_id = f"stateless_turn_{turn:04d}"
+
+        loop = asyncio.get_running_loop()
+        current_task = asyncio.current_task()
+        with self._active_lock:
+            self._active_loop = loop
+            self._active_task = current_task
+
+        try:
+            for attempt in range(1, self.max_repair_attempts + 1):
+                if self._cancel_event.is_set():
+                    return BackendTurnResult(
+                        code=None,
+                        input_tokens=input_tokens,
+                        cached_input_tokens=cached_input_tokens,
+                        output_tokens=output_tokens,
+                        requests=requests,
+                        submission_attempts=tuple(self._submission.attempts),
+                        status="cancelled",
+                        error="cancelled",
+                        elapsed_s=time.monotonic() - started,
+                    )
+
+                estimated = estimate_request_input_tokens(
+                    messages, model_request_parameters=request_params
+                )
+                if estimated > self.max_input_tokens:
+                    raise InputTokenBudgetExceeded(
+                        estimated_tokens=estimated, limit=self.max_input_tokens
+                    )
+
+                remaining = timeout_s - (time.monotonic() - started)
+                if remaining <= 0:
+                    return BackendTurnResult(
+                        code=None,
+                        input_tokens=input_tokens,
+                        cached_input_tokens=cached_input_tokens,
+                        output_tokens=output_tokens,
+                        requests=requests,
+                        submission_attempts=tuple(self._submission.attempts),
+                        status="error",
+                        error=f"API submission timed out after {timeout_s:g}s",
+                        retryable=True,
+                        elapsed_s=time.monotonic() - started,
+                    )
+
+                if self._capture is not None:
+                    self._capture.run_key = (run_id, attempt)
+
+                response = await asyncio.wait_for(
+                    active_model.request(messages, model_settings, request_params),
+                    timeout=remaining,
+                )
+                requests += 1
+                usage = getattr(response, "usage", None)
+                if usage is not None:
+                    input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
+                    cached_input_tokens += int(
+                        getattr(usage, "cache_read_tokens", 0) or 0
+                    )
+                    output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
+
+                for part in response.parts:
+                    if isinstance(part, TextPart) and part.content:
+                        assistant_texts.append(part.content)
+
+                finish_reason = getattr(response, "finish_reason", None)
+                if finish_reason not in {"tool_call", "tool_calls", "stop", None}:
+                    err_msg = (
+                        "model response truncated (finish_reason=length)"
+                        if finish_reason == "length"
+                        else f"unexpected model finish_reason={finish_reason!r}"
+                    )
+                    return BackendTurnResult(
+                        code=None,
+                        input_tokens=input_tokens,
+                        cached_input_tokens=cached_input_tokens,
+                        output_tokens=output_tokens,
+                        requests=requests,
+                        submission_attempts=tuple(self._submission.attempts),
+                        status="no_code",
+                        error=err_msg,
+                        assistant_text="\n".join(assistant_texts)
+                        if assistant_texts
+                        else None,
+                        elapsed_s=time.monotonic() - started,
+                    )
+
+                tool_calls = [
+                    part for part in response.parts if isinstance(part, ToolCallPart)
+                ]
+                if len(tool_calls) != 1 or tool_calls[0].tool_name != PYTHON_TOOL_NAME:
+                    return BackendTurnResult(
+                        code=None,
+                        input_tokens=input_tokens,
+                        cached_input_tokens=cached_input_tokens,
+                        output_tokens=output_tokens,
+                        requests=requests,
+                        submission_attempts=tuple(self._submission.attempts),
+                        status="no_code",
+                        error=(
+                            "expected exactly one python tool call; "
+                            f"got {[c.tool_name for c in tool_calls]}"
+                        ),
+                        assistant_text="\n".join(assistant_texts)
+                        if assistant_texts
+                        else None,
+                        elapsed_s=time.monotonic() - started,
+                    )
+
+                call = tool_calls[0]
+                raw_args = call.args
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args: Any = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        receipt = {
+                            "accepted": False,
+                            "error": "arguments must be a valid JSON object",
+                            "motion_attempted": False,
+                        }
+                        self._submission.attempts.append(
+                            {"arguments": raw_args, "result": dict(receipt)}
+                        )
+                    else:
+                        receipt = self._submission.submit(PYTHON_TOOL_NAME, parsed_args)
+                elif isinstance(raw_args, dict):
+                    receipt = self._submission.submit(PYTHON_TOOL_NAME, raw_args)
+                else:
+                    receipt = {
+                        "accepted": False,
+                        "error": "arguments must be a JSON object",
+                        "motion_attempted": False,
+                    }
+                    self._submission.attempts.append(
+                        {"arguments": raw_args, "result": dict(receipt)}
+                    )
+
+                if self._capture is not None:
+                    cap_key = (run_id, attempt, call.tool_call_id)
+                    cap_call = self._capture.calls.get(cap_key)
+                    if cap_call is not None:
+                        cap_call.start()
+                        cap_call.finish(
+                            "completed" if receipt.get("accepted") else "failed",
+                            str(receipt.get("error", "")),
+                        )
+                        from rpent.session.planner_capture import sdk_payload
+
+                        self._capture.state.update_tool_call(
+                            cap_call.tool_call_id,
+                            feedback=sdk_payload("rpent.submission_receipt", receipt),
+                            missing={"feedback": None},
+                        )
+
+                if receipt.get("accepted") and self._submission.value is not None:
+                    return BackendTurnResult(
+                        code=self._submission.value["code"],
+                        accepted_cell=dict(self._submission.accepted or {}),
+                        tool_call_id=call.tool_call_id,
+                        input_tokens=input_tokens,
+                        cached_input_tokens=cached_input_tokens,
+                        output_tokens=output_tokens,
+                        requests=requests,
+                        submission_attempts=tuple(self._submission.attempts),
+                        status="completed",
+                        assistant_text="\n".join(assistant_texts)
+                        if assistant_texts
+                        else None,
+                        elapsed_s=time.monotonic() - started,
+                    )
+
+                messages.append(response)
+                messages.append(
+                    ModelRequest(
+                        parts=[
+                            ToolReturnPart(
+                                tool_name=PYTHON_TOOL_NAME,
+                                content=json.dumps(receipt, ensure_ascii=False),
+                                tool_call_id=call.tool_call_id,
+                            )
+                        ]
+                    )
+                )
+
+            return BackendTurnResult(
+                code=None,
+                input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
+                output_tokens=output_tokens,
+                requests=requests,
+                submission_attempts=tuple(self._submission.attempts),
+                status="no_code",
+                error=(
+                    f"model did not submit valid source after "
+                    f"{self.max_repair_attempts} attempt(s)"
+                ),
+                assistant_text="\n".join(assistant_texts) if assistant_texts else None,
+                elapsed_s=time.monotonic() - started,
+            )
+        except InputTokenBudgetExceeded:
+            raise
+        except asyncio.CancelledError:
+            return BackendTurnResult(
+                code=None,
+                input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
+                output_tokens=output_tokens,
+                requests=requests,
+                submission_attempts=tuple(self._submission.attempts),
+                status="cancelled",
+                error="cancelled",
+                elapsed_s=time.monotonic() - started,
+            )
+        except asyncio.TimeoutError:
+            return BackendTurnResult(
+                code=None,
+                input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
+                output_tokens=output_tokens,
+                requests=requests,
+                submission_attempts=tuple(self._submission.attempts),
+                status="error",
+                error=f"API submission timed out after {timeout_s:g}s",
+                retryable=True,
+                elapsed_s=time.monotonic() - started,
+            )
+        except Exception as exc:
+            err_text = f"{type(exc).__name__}: {exc}"
+            status_code = getattr(exc, "status_code", None)
+            if status_code is None:
+                status_code = getattr(
+                    getattr(exc, "response", None), "status_code", None
+                )
+            if isinstance(status_code, int):
+                is_retryable = status_code == 429 or 500 <= status_code < 600
+            else:
+                is_retryable = isinstance(
+                    exc, (TimeoutError, ConnectionError)
+                ) or is_transient_error_text(err_text)
+            return BackendTurnResult(
+                code=None,
+                input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
+                output_tokens=output_tokens,
+                requests=requests,
+                submission_attempts=tuple(self._submission.attempts),
+                status="error",
+                error=err_text,
+                retryable=is_retryable,
+                elapsed_s=time.monotonic() - started,
+                metadata={
+                    "status_code": status_code,
+                    "non_retryable": not is_retryable,
+                },
+            )
+        finally:
+            if self._capture is not None:
+                self._capture.settle(run_id, "Stateless submission turn ended.")
+            self._submission.close()
+            with self._active_lock:
+                self._active_loop = None
+                self._active_task = None

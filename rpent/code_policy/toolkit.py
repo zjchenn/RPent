@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections.abc import Iterable
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -36,6 +37,25 @@ MEMORY_TOOLS = frozenset({"read_text_file", "write_text_file", "list_dir"})
 OPERATOR_TOOLS = frozenset({"request_scene_reset", "request_operator_verdict"})
 MAX_IMAGES = 8
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
+
+
+def _summarize_for_log(value: Any) -> Any:
+    """Replace bulky inline ndarray base64 blobs with metadata before logging."""
+    if isinstance(value, dict):
+        if len(value) == 1 and "__ndarray__" in value:
+            spec = value["__ndarray__"]
+            if isinstance(spec, dict) and isinstance(spec.get("b64"), str):
+                return {
+                    "__ndarray__": {
+                        "dtype": spec.get("dtype"),
+                        "shape": spec.get("shape"),
+                        "b64_bytes": len(spec["b64"]),
+                    }
+                }
+        return {key: _summarize_for_log(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_summarize_for_log(item) for item in value]
+    return value
 
 
 class CodePolicyTools(Toolkit):
@@ -59,19 +79,34 @@ class CodePolicyTools(Toolkit):
         timeout_s: float = 120.0,
         max_calls: int = 100,
         include_images: bool = True,
+        exclude_tools: Iterable[str] = (),
+        data_tool_prefix: str | None = "data_",
+        finish_any_tool: bool = False,
     ) -> None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("code timeout must be finite and positive")
         if type(max_calls) is not int or max_calls <= 0:
             raise ValueError("code call budget must be a positive integer")
         self._toolkit = toolkit
+        excluded = MEMORY_TOOLS | frozenset(exclude_tools)
         self._declarations = {
             item.name: item
             for item in toolkit.list_tools()
-            if item.name not in MEMORY_TOOLS
+            if item.name not in excluded
         }
         if "python" in self._declarations:
             raise ValueError("Robot tools conflict with the code-policy API")
+        self._data_prefix = data_tool_prefix
+        self._data_declarations: dict[str, Tool] = {}
+        if data_tool_prefix:
+            for name, declaration in self._declarations.items():
+                if (
+                    name not in OPERATOR_TOOLS
+                    and name.startswith(data_tool_prefix)
+                    and len(name) > len(data_tool_prefix)
+                ):
+                    self._data_declarations[name] = declaration
+        self._finish_any_tool = bool(finish_any_tool)
         self._include_images = include_images
         self._timeout_s = timeout_s
         self._max_calls = max_calls
@@ -83,16 +118,33 @@ class CodePolicyTools(Toolkit):
         self._images: list[bytes] = []
         self._last_result: dict[str, Any] | None = None
         self._finish_result: dict[str, Any] | None = None
+        self._cell_calls: list[dict[str, Any]] = []
+        self._last_cell_calls: list[dict[str, Any]] = []
+        self._last_cell_result: dict[str, Any] | None = None
+        self._python_run_seq = 0
         super().__init__(
             dashboard_events=NullDashboardEventSink(),
             state=toolkit.state,
             memory=None,
+        )
+        data_tool_params = (
+            {
+                name.removeprefix(data_tool_prefix): list(
+                    declaration.args_schema.model_fields
+                )
+                for name, declaration in self._data_declarations.items()
+            }
+            if data_tool_prefix and self._data_declarations
+            else None
         )
         self._session = CodeSession(
             tools=[item.name for item in self.robot_tools()],
             dispatch=self._dispatch,
             workspace=self._output_dir,
             on_interrupt=self._stop_robot,
+            data_tools=data_tool_params,
+            data_prefix=data_tool_prefix or "data_",
+            finish_any_tool=self._finish_any_tool,
         )
 
     def _register_common_tools(self) -> None:
@@ -108,12 +160,69 @@ class CodePolicyTools(Toolkit):
                 )
 
     def robot_tools(self) -> tuple[Tool, ...]:
-        """Return the original declarations available through the Python proxy."""
+        """Return the original declarations available through the ``robo`` proxy."""
         return tuple(
             item
             for item in self._declarations.values()
             if item.name not in OPERATOR_TOOLS
+            and item.name not in self._data_declarations
         )
+
+    def data_tools(self) -> tuple[Tool, ...]:
+        """Return declarations exposed through the ``data`` proxy."""
+        return tuple(self._data_declarations.values())
+
+    @property
+    def data_tool_prefix(self) -> str | None:
+        """Return the prefix stripped when binding ``data.<name>`` helpers."""
+        return self._data_prefix
+
+    @property
+    def underlying_toolkit(self) -> Toolkit:
+        """Return the borrowed underlying robot toolkit."""
+        return self._toolkit
+
+    def has_underlying_tool(self, name: str) -> bool:
+        """Return whether the borrowed toolkit registers ``name``."""
+        return any(item.name == name for item in self._toolkit.list_tools())
+
+    def execute_host_tool(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> ToolResult:
+        """Invoke a host-only tool directly on the borrowed underlying toolkit."""
+        return self._toolkit.execute_tool(name, dict(arguments or {}))
+
+    @property
+    def last_cell_calls(self) -> list[dict[str, Any]]:
+        """Return the ordered ``robo.*`` call records from the latest cell."""
+        return list(self._last_cell_calls)
+
+    @property
+    def last_cell_result(self) -> dict[str, Any] | None:
+        """Return the raw execution metadata dictionary from the latest cell."""
+        return (
+            dict(self._last_cell_result) if self._last_cell_result is not None else None
+        )
+
+    @property
+    def finish_result(self) -> dict[str, Any] | None:
+        """Return the terminal ``_finish`` payload if the session has finished."""
+        return dict(self._finish_result) if self._finish_result is not None else None
+
+    @property
+    def namespace_epoch(self) -> int:
+        """Return how many times the worker namespace has been reset."""
+        return self._session.namespace_epoch
+
+    @property
+    def timeout_s(self) -> float:
+        """Return the per-cell wall-clock limit in seconds."""
+        return self._timeout_s
+
+    @property
+    def max_calls(self) -> int:
+        """Return the per-cell ``robo.*`` call limit."""
+        return self._max_calls
 
     @tool
     def python(self, code: str) -> ToolResult:
@@ -122,15 +231,21 @@ class CodePolicyTools(Toolkit):
         Args:
             code: Python source. Prefer bounded loops with explicit feedback checks.
         """
+        self._python_run_seq += 1
         self._calls = 0
         self._images = []
         self._last_result = None
+        self._cell_calls = []
+        self._last_cell_calls = []
+        self._last_cell_result = None
         result = self._session.execute(code, timeout_s=self._timeout_s)
         result.update(
             primitive_call_count=self._calls,
             last_tool_result=self._last_result,
             finished=self._finish_result is not None,
         )
+        self._last_cell_calls = list(self._cell_calls)
+        self._last_cell_result = dict(result)
         result_path = self._output_dir / f"cell_{result['cell']:06d}.json"
         result_path.write_text(
             json.dumps(result, indent=2, ensure_ascii=False, default=str) + "\n",
@@ -144,10 +259,15 @@ class CodePolicyTools(Toolkit):
 
     def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ToolResult:
         """Use Toolkit dispatch, then recover an interrupted Python session."""
+        run_before = self._python_run_seq
         result = super().execute_tool(name, input_dict)
-        if name == "python" and result.data.get("namespace_reset"):
-            # Resume only after Toolkit has released the active cell.
-            self._resume(external=False)
+        if name == "python":
+            if self._python_run_seq == run_before:
+                self._last_cell_calls = []
+                self._last_cell_result = None
+            elif result.data.get("namespace_reset"):
+                # Resume only after Toolkit has released the active cell.
+                self._resume(external=False)
         return result
 
     def _request_operator(self, name: str, **arguments: Any) -> ToolResult:
@@ -158,6 +278,8 @@ class CodePolicyTools(Toolkit):
         with self._scheduler.condition:
             if self._scheduler.paused or self._scheduler.closed:
                 raise RuntimeError("Code-policy execution was cancelled")
+        if name in self._data_declarations:
+            return self._dispatch_data(name, arguments)
         if not self._declarations[name].readonly:
             self._images = []
         if self._calls >= self._max_calls:
@@ -173,7 +295,19 @@ class CodePolicyTools(Toolkit):
         try:
             result = self._execute_robot_call(name, arguments)
             self._last_result = result.to_dict()
-            if verdict := finish_payload(name, result.data, is_error=result.is_error):
+            if self._finish_any_tool:
+                verdict = (
+                    dict(result.data)
+                    if (
+                        not result.is_error
+                        and result.data.get("error") is None
+                        and result.data.get("_finish") is True
+                    )
+                    else None
+                )
+            else:
+                verdict = finish_payload(name, result.data, is_error=result.is_error)
+            if verdict is not None:
                 self._finish_result = verdict
             entry["result"] = self._last_result
             if self._include_images and result.images:
@@ -197,8 +331,41 @@ class CodePolicyTools(Toolkit):
             raise
         finally:
             entry["elapsed_s"] = time.perf_counter() - started
+            self._cell_calls.append(dict(entry))
             with (self._output_dir / "calls.jsonl").open("a", encoding="utf-8") as file:
-                file.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+                file.write(
+                    json.dumps(
+                        _summarize_for_log(entry), ensure_ascii=False, default=str
+                    )
+                    + "\n"
+                )
+
+    def _dispatch_data(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Dispatch a ``data.<x>`` helper without consuming per-cell ACT budget."""
+        started = time.perf_counter()
+        entry: dict[str, Any] = {
+            "cell": self._session.cell,
+            "kind": "data",
+            "tool": name,
+            "arguments": arguments,
+        }
+        try:
+            result = self._execute_robot_call(name, arguments)
+            payload = result.to_dict()
+            entry["result"] = payload
+            return payload
+        except Exception as exc:
+            entry["error"] = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            entry["elapsed_s"] = time.perf_counter() - started
+            with (self._output_dir / "calls.jsonl").open("a", encoding="utf-8") as file:
+                file.write(
+                    json.dumps(
+                        _summarize_for_log(entry), ensure_ascii=False, default=str
+                    )
+                    + "\n"
+                )
 
     def _execute_robot_call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         parent = current_tool_call.get()

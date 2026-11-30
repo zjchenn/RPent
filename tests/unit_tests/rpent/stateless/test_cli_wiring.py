@@ -49,7 +49,7 @@ def test_stateless_cli_defaults_and_overrides():
     assert args.code_max_calls == 32
     assert args.max_input_tokens == 300_000
     assert args.reasoning_effort == "high"
-    assert args.code_explanation is False
+    assert args.code_explanation is None
     assert args.planner_turn_retries == 3
     assert args.planner_capacity_retries is None
     assert args.planner_turn_retry_backoff_s == 30.0
@@ -116,6 +116,100 @@ def test_stateless_cli_defaults_and_overrides():
     assert overrides is not None
     assert overrides.temperature == 0.7
     assert overrides.omit_reasoning_effort is True
+
+    # Explicit --no-code-explanation overrides the non-Qwen stateless default.
+    parser3 = cli_main._build_argparser()
+    argv3 = ["--planner", "stateless", "--no-code-explanation"]
+    early3, _ = parser3.parse_known_args(argv3)
+    apply_stateless_cli_defaults(parser3, early3, argv3)
+    args3 = parser3.parse_args(argv3)
+    assert args3.code_explanation is False
+
+
+def test_resolve_code_explanation_matches_xr3_model_defaults(tmp_path: Path):
+    from rpent.cli.stateless import resolve_code_explanation
+
+    # Non-Qwen stateless models (including default gpt-6-astra) default to True.
+    assert resolve_code_explanation(None, planner="stateless") is True
+    assert (
+        resolve_code_explanation(
+            None, planner="stateless", backend="codex", model="gpt-6-astra"
+        )
+        is True
+    )
+    # Qwen models default to False (student role in XR3).
+    assert (
+        resolve_code_explanation(
+            None,
+            planner="stateless",
+            backend="api",
+            model="openai-chat:Qwen3.5-27B-student",
+        )
+        is False
+    )
+    # Explicit CLI overrides win for both model families.
+    assert (
+        resolve_code_explanation(
+            False, planner="stateless", backend="codex", model="gpt-6-astra"
+        )
+        is False
+    )
+    assert (
+        resolve_code_explanation(
+            True,
+            planner="stateless",
+            backend="api",
+            model="openai-chat:Qwen3.5-27B-student",
+        )
+        is True
+    )
+    # Non-stateless planners keep False by default.
+    assert resolve_code_explanation(None, planner="api", model="gpt-6-astra") is False
+
+    base_cfg = RunConfig(
+        recipe_tag="demo",
+        output_dir=tmp_path,
+        prompt_vars={},
+        task_desc={"task": "demo"},
+    )
+    default_codex_cfg = configure_policy(
+        base_cfg,
+        Namespace(
+            planner="stateless",
+            policy_mode="code",
+            no_am=True,
+            stateless_backend="codex",
+            model=None,
+            code_explanation=None,
+        ),
+    )
+    assert default_codex_cfg.prompt_vars["code_explanation"] is True
+
+    disabled_codex_cfg = configure_policy(
+        base_cfg,
+        Namespace(
+            planner="stateless",
+            policy_mode="code",
+            no_am=True,
+            stateless_backend="codex",
+            model="gpt-6-astra",
+            code_explanation=False,
+        ),
+    )
+    assert disabled_codex_cfg.prompt_vars["code_explanation"] is False
+
+    default_qwen_cfg = configure_policy(
+        base_cfg,
+        Namespace(
+            planner="stateless",
+            policy_mode="code",
+            no_am=True,
+            stateless_backend="api",
+            model="openai-chat:Qwen3-VL-32B",
+            code_explanation=None,
+        ),
+    )
+    assert default_qwen_cfg.prompt_vars["code_explanation"] is False
 
 
 @pytest.mark.parametrize(

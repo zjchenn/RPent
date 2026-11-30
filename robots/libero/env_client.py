@@ -114,3 +114,15 @@ class LiberoEnvClient(BaseEnvClient):
         width: int = 256,
     ) -> dict | None:
         return super().get_camera_meta(camera_name, height=height, width=width)
+
+    def check_success(self) -> bool:
+        """Read native LIBERO task-success predicate without stepping physics."""
+        return bool(
+            self._client.call("env.check_success", timeout_s=self._TIMEOUT_S["default"])
+        )
+
+    def get_pad_contacts(self) -> dict[str, Any]:
+        """Read raw Panda finger-pad contacts without stepping or mutating physics."""
+        return self._client.call(
+            "env.get_pad_contacts", timeout_s=self._TIMEOUT_S["default"]
+        )

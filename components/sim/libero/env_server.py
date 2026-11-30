@@ -134,8 +134,8 @@ def make_env(
     )
     from components.sim.libero.contacts import pad_contact_worker_port
 
-    env_class: type = LiberoEnv
-    if deterministic_reset:
+    env_class: Any = LiberoEnv
+    if deterministic_reset and isinstance(env_class, type):
         from components.sim.libero.reset_seed import deterministic_libero_class
 
         env_class = deterministic_libero_class(env_class)

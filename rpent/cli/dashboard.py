@@ -32,7 +32,7 @@ from rpent.cli.main import (
     _serialize_messages,
     _with_shared_mcp_servers,
 )
-from rpent.cli.policy import configure_policy, planner_policy
+from rpent.cli.policy import build_model_overrides, configure_policy, planner_policy
 from rpent.dashboard.events import RunStartedEvent
 from rpent.evaluation import RunFinalizationContext
 from rpent.memory import MemoryManager
@@ -118,6 +118,14 @@ def run_dashboard_session(
         )
     if args.planner == "api" and not args.model:
         parser.error("--model is required when --planner=api")
+    if (
+        args.planner == "stateless"
+        and getattr(args, "stateless_backend", "codex") == "api"
+        and not args.model
+    ):
+        parser.error(
+            "--model is required when --planner=stateless --stateless-backend=api"
+        )
 
     if args.output_dir is None:
         timestamp = datetime.now().strftime("%Y%m%d-%H:%M:%S")
@@ -360,6 +368,30 @@ def _run_dashboard_task(
                         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
                         dashboard_events=state,
                         no_images=args.no_images,
+                        stateless_backend=getattr(
+                            task_args, "stateless_backend", "codex"
+                        ),
+                        max_cells=getattr(task_args, "max_cells", 120),
+                        max_input_tokens=getattr(
+                            task_args, "max_input_tokens", 300_000
+                        ),
+                        stateless_tool_choice=getattr(
+                            task_args, "stateless_tool_choice", None
+                        ),
+                        turn_retries=getattr(task_args, "planner_turn_retries", 3),
+                        capacity_fast_retries=getattr(
+                            task_args, "planner_capacity_retries", 5
+                        ),
+                        turn_retry_backoff_s=getattr(
+                            task_args, "planner_turn_retry_backoff_s", 30.0
+                        ),
+                        wall_timeout_s=getattr(
+                            task_args, "planner_wall_timeout_s", None
+                        ),
+                        codex_stream_max_retries=getattr(
+                            task_args, "codex_stream_max_retries", 0
+                        ),
+                        model_overrides=build_model_overrides(task_args),
                     )
                     session_prompt_vars = {
                         **prompt_vars,

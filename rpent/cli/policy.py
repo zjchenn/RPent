@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 from argparse import Namespace
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -28,7 +29,18 @@ from rpent.prompt.code_policy import code_policy_api_reference
 from rpent.robots.robot_spec import RobotSpec, RunConfig
 
 if TYPE_CHECKING:
+    from rpent.planner.capabilities import ModelRequestOverrides
     from rpent.tools import Toolkit
+
+
+def build_model_overrides(args: Namespace) -> ModelRequestOverrides | None:
+    """Parse optional ``--model-settings`` overrides from CLI arguments."""
+    raw = getattr(args, "model_settings", None)
+    if raw is None:
+        return None
+    from rpent.planner.capabilities import parse_model_settings
+
+    return parse_model_settings(raw)
 
 
 def validate_policy_options(args: Namespace, robot: RobotSpec) -> None:
@@ -52,6 +64,11 @@ def configure_policy(config: RunConfig, args: Namespace) -> RunConfig:
         "policy_mode": "code",
         "no_am": getattr(args, "no_am", False),
     }
+    if getattr(args, "planner", None) == "stateless":
+        prompt_vars["planner"] = "stateless"
+        prompt_vars["code_explanation"] = bool(getattr(args, "code_explanation", False))
+    elif getattr(args, "code_explanation", False):
+        prompt_vars["code_explanation"] = True
     for name in ("memory_dir", "memory_inbox"):
         prompt_vars.pop(name, None)
     return replace(config, prompt_vars=prompt_vars, use_memory=False)
@@ -71,20 +88,40 @@ def planner_policy(
 
     from rpent.code_policy.toolkit import CodePolicyTools
 
+    is_stateless = getattr(args, "planner", None) == "stateless"
     policy = CodePolicyTools(
         toolkit,
         output_dir=output_dir,
         timeout_s=args.code_timeout_s,
         max_calls=args.code_max_calls,
         include_images=not args.no_images,
+        exclude_tools=("observe",) if is_stateless else (),
+        data_tool_prefix="data_" if is_stateless else None,
+        finish_any_tool=is_stateless,
     )
     try:
-        yield (
-            policy,
-            {
-                **prompt_vars,
+        if is_stateless:
+            from rpent.prompt.stateless_code import stateless_code_api_reference
+            from rpent.stateless.contracts import DEFAULT_MAX_CELLS, StatelessLimits
+
+            api_ref = stateless_code_api_reference(
+                policy.robot_tools(),
+                policy.data_tools(),
+                data_prefix=policy.data_tool_prefix or "data_",
+            )
+            limits = StatelessLimits(
+                timeout_s=args.code_timeout_s,
+                max_act_calls=args.code_max_calls,
+                max_cells=getattr(args, "max_cells", DEFAULT_MAX_CELLS),
+            )
+            extra_vars: dict[str, Any] = {
+                "code_policy_api": api_ref,
+                "execution_limits": json.dumps(limits.to_dict(), ensure_ascii=False),
+            }
+        else:
+            extra_vars = {
                 "code_policy_api": code_policy_api_reference(policy.robot_tools()),
-            },
-        )
+            }
+        yield policy, {**prompt_vars, **extra_vars}
     finally:
         policy.close()

@@ -46,6 +46,7 @@ from rpent.stateless.contracts import (
     DEFAULT_MIN_ATTEMPT_BUDGET_S,
     DEFAULT_TURN_RETRIES,
     DEFAULT_TURN_RETRY_BACKOFF_S,
+    DEFAULT_TURN_RETRY_MAX_BACKOFF_S,
     BackendTurnResult,
     StatelessBackend,
     StatelessLimits,
@@ -143,8 +144,9 @@ class StatelessCodeLoop(Planner):
         wall_timeout_s: float | None = None,
         min_attempt_budget_s: float | None = None,
         turn_retries: int = DEFAULT_TURN_RETRIES,
-        capacity_fast_retries: int = DEFAULT_CAPACITY_FAST_RETRIES,
+        capacity_fast_retries: int | None = DEFAULT_CAPACITY_FAST_RETRIES,
         turn_retry_backoff_s: float = DEFAULT_TURN_RETRY_BACKOFF_S,
+        turn_retry_max_backoff_s: float | None = None,
         dashboard_events: DashboardEventSink | None = None,
         no_images: bool = False,
     ) -> None:
@@ -162,10 +164,18 @@ class StatelessCodeLoop(Planner):
             raise ValueError("min_attempt_budget_s must be finite and non-negative")
         if type(turn_retries) is not int or turn_retries < 0:
             raise ValueError("turn_retries must be a non-negative integer")
-        if type(capacity_fast_retries) is not int or capacity_fast_retries < 0:
-            raise ValueError("capacity_fast_retries must be a non-negative integer")
+        if capacity_fast_retries is not None and (
+            type(capacity_fast_retries) is not int or capacity_fast_retries < 0
+        ):
+            raise ValueError(
+                "capacity_fast_retries must be a non-negative integer or None"
+            )
         if not math.isfinite(turn_retry_backoff_s) or turn_retry_backoff_s < 0:
             raise ValueError("turn_retry_backoff_s must be finite and non-negative")
+        if turn_retry_max_backoff_s is not None and (
+            not math.isfinite(turn_retry_max_backoff_s) or turn_retry_max_backoff_s < 0
+        ):
+            raise ValueError("turn_retry_max_backoff_s must be finite and non-negative")
         self.backend = backend
         self.output_dir = Path(output_dir) / "stateless"
         self.max_cells = max_cells
@@ -185,6 +195,11 @@ class StatelessCodeLoop(Planner):
         self.turn_retries = turn_retries
         self.capacity_fast_retries = capacity_fast_retries
         self.turn_retry_backoff_s = float(turn_retry_backoff_s)
+        self.turn_retry_max_backoff_s = (
+            float(turn_retry_max_backoff_s)
+            if turn_retry_max_backoff_s is not None
+            else max(DEFAULT_TURN_RETRY_MAX_BACKOFF_S, self.turn_retry_backoff_s)
+        )
         self.dashboard_events = dashboard_events or NullDashboardEventSink()
         self.no_images = no_images
 
@@ -193,11 +208,15 @@ class StatelessCodeLoop(Planner):
             return None
         return self.wall_timeout_s - (time.monotonic() - started)
 
-    def _retry_backoff_seconds(self) -> float:
+    def _retry_backoff_seconds(self, retry_index: int = 0) -> float:
         if self.turn_retry_backoff_s <= 0:
             return 0.0
-        max_jitter = min(5.0, self.turn_retry_backoff_s * 0.25)
-        return self.turn_retry_backoff_s + random.uniform(0.0, max_jitter)
+        exponent = max(0, retry_index)
+        base_delay = self.turn_retry_backoff_s * (2**exponent)
+        if self.turn_retry_max_backoff_s > 0:
+            base_delay = min(base_delay, self.turn_retry_max_backoff_s)
+        max_jitter = min(5.0, base_delay * 0.25)
+        return base_delay + random.uniform(0.0, max_jitter)
 
     def solve(
         self,
@@ -467,17 +486,22 @@ class StatelessCodeLoop(Planner):
                     if not is_retryable:
                         break
                     if retry_kind == "capacity_fast_retry":
-                        if turn_capacity_retries_used >= self.capacity_fast_retries:
+                        if (
+                            self.capacity_fast_retries is not None
+                            and turn_capacity_retries_used >= self.capacity_fast_retries
+                        ):
                             exhausted_detail = "capacity_fast_retries_exhausted"
                             break
-                        limit_for_kind = self.capacity_fast_retries
+                        limit_for_kind: int | None = self.capacity_fast_retries
+                        retry_index_for_kind = turn_capacity_retries_used
                     else:
                         if turn_other_retries_used >= self.turn_retries:
                             exhausted_detail = "transient_retries_exhausted"
                             break
                         limit_for_kind = self.turn_retries
+                        retry_index_for_kind = turn_other_retries_used
 
-                    backoff_s = self._retry_backoff_seconds()
+                    backoff_s = self._retry_backoff_seconds(retry_index_for_kind)
                     remaining_after_attempt = self._remaining_wall_s(started)
                     if (
                         remaining_after_attempt is not None
@@ -509,16 +533,19 @@ class StatelessCodeLoop(Planner):
                     turn_retries_used += 1
                     total_transient_retries += 1
                     attempt_record["backoff_s"] = round(backoff_s, 3)
+                    limit_label = (
+                        "inf" if limit_for_kind is None else str(limit_for_kind)
+                    )
                     logger.warning(
                         "Stateless turn %d transient failure (%s) on attempt %d (%s); "
-                        "retrying in %.1fs (%d/%d %s retries)",
+                        "retrying in %.1fs (%d/%s %s retries)",
                         turn,
                         retry_kind,
                         attempt_index,
                         turn_result.error,
                         backoff_s,
                         used_for_kind,
-                        limit_for_kind,
+                        limit_label,
                         retry_kind,
                     )
                     if backoff_s > 0 and stop_event.wait(backoff_s):

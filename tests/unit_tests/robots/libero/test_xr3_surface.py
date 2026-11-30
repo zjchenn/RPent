@@ -1389,18 +1389,22 @@ def test_xr3_code_system_prompt_sections_and_explanation_toggle():
     assert "Persistence and task budget" not in rendered
     assert "DONE sentinel" not in rendered
 
-    with_expl = format_prompt(
-        code_system_prompt(
-            {
-                "pointing_mode": "pixel",
-                "task": 0,  # int task index must NOT leak into TASK section
-                "code_explanation": True,
-            }
-        ),
-        variables={},
+    with_expl_sections = code_system_prompt(
+        {
+            "pointing_mode": "pixel",
+            "task": 0,  # int task index must NOT leak into TASK section
+            "code_explanation": True,
+        }
     )
-    assert "explanation keyword argument" in with_expl
-    assert "TASK" not in code_system_prompt({"pointing_mode": "pixel", "task": 0})
+    assert "TASK" not in with_expl_sections
+    from robots.libero.xr3.prompts import TEACHER_EXPLANATION
+
+    assert TEACHER_EXPLANATION in with_expl_sections["GENERAL"]
+    # Contract with core PromptBundle deduplication: single robot-owned explanation
+    # block inside GENERAL using the XR3 verbatim "explanation keyword argument" text.
+    with_expl = format_prompt(with_expl_sections, variables={})
+    assert with_expl.lower().replace("`", "").count("explanation keyword argument") == 1
+    assert "Action explanation" not in with_expl
 
 
 def test_xr3_data_state_and_finish_contracts_match_xr3_wording(tmp_path: Path):

@@ -315,3 +315,65 @@ def test_env_facade_and_client_get_pad_contacts_rpc(make_server_and_client):
     with make_server_and_client(facade, "socket") as rpc:
         client = LiberoEnvClient(rpc, expected_meta={"suite": "libero_object"})
         assert client.get_pad_contacts() == payload
+
+
+def test_make_env_wires_deterministic_reset_and_pad_contacts(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import sys
+    import types
+
+    from components.sim.libero import contacts as contacts_mod
+    from components.sim.libero import env_server
+    from components.sim.libero.reset_seed import RESET_PROTOCOL
+
+    created: list[dict] = []
+
+    class FakeLiberoEnv:
+        def __init__(self, **kwargs):
+            created.append({"cls": type(self), "kwargs": kwargs})
+
+        def get_env_fns(self):
+            return []
+
+    class FakeSuite:
+        n_tasks = 2
+
+        def get_task_init_states(self, task_id: int):
+            return [task_id, task_id + 10]
+
+    fake_libero_env_mod = types.ModuleType("rlinf.envs.sim.libero.libero_env")
+    fake_libero_env_mod.LiberoEnv = FakeLiberoEnv  # type: ignore[attr-defined]
+    fake_utils_mod = types.ModuleType("rlinf.envs.sim.libero.utils")
+    fake_utils_mod.benchmark = SimpleNamespace(  # type: ignore[attr-defined]
+        get_benchmark=lambda name: FakeSuite
+    )
+    monkeypatch.setitem(
+        sys.modules, "rlinf.envs.sim.libero.libero_env", fake_libero_env_mod
+    )
+    monkeypatch.setitem(sys.modules, "rlinf.envs.sim.libero.utils", fake_utils_mod)
+
+    port_classes: list[type] = []
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _fake_port(base_cls):
+        port_classes.append(base_cls)
+        yield
+
+    monkeypatch.setattr(contacts_mod, "pad_contact_worker_port", _fake_port)
+
+    # Default: deterministic_reset=True wraps LiberoEnv with DeterministicLiberoEnv.
+    env_det = env_server.make_env(1, 0, suite_name="libero_10_task")
+    assert getattr(env_det, "rpent_reset_protocol", None) == RESET_PROTOCOL
+    assert getattr(port_classes[-1], "rpent_reset_protocol", None) == RESET_PROTOCOL
+    assert issubclass(created[-1]["cls"], FakeLiberoEnv)
+    assert created[-1]["cls"] is not FakeLiberoEnv
+
+    # Opt-out: deterministic_reset=False uses bare LiberoEnv.
+    env_raw = env_server.make_env(
+        1, 0, suite_name="libero_10_task", deterministic_reset=False
+    )
+    assert not hasattr(env_raw, "rpent_reset_protocol")
+    assert created[-1]["cls"] is FakeLiberoEnv

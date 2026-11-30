@@ -74,13 +74,209 @@ _CLEANUP_TIMEOUT_S = 5.0
 
 _CODEX_STATELESS_PROVIDER_ID = "rpent_openai"
 
-_CODEX_STATELESS_OVERRIDES = (
-    "features.shell_tool=false",
-    "features.unified_exec=false",
-    'mcp_servers.rpent.default_tools_approval_mode="approve"',
-    'mcp_servers.rpent.tools.python.approval_mode="approve"',
-    "mcp_servers.rpent.tools.python.output_token_limit=30000",
+# Client-side capabilities disabled in stateless mode to match XR3's input
+# isolation surface (see RPent-XR-XR3-V3 codex_audit.DISABLED_FEATURES).
+CODEX_STATELESS_DISABLED_FEATURES: tuple[str, ...] = (
+    "shell_tool",
+    "unified_exec",
+    "apps",
+    "plugins",
+    "multi_agent",
+    "hooks",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "computer_use",
+    "image_generation",
+    "code_mode",
+    "goals",
+    "sleep_tool",
+    "skill_search",
+    "skill_mcp_dependency_install",
+    "view_image",
+    "tool_suggest",
+    "remote_plugin",
+    "workspace_dependencies",
 )
+
+_CODEX_STATELESS_OVERRIDES: tuple[str, ...] = (
+    *(f"features.{feature}=false" for feature in CODEX_STATELESS_DISABLED_FEATURES),
+    "features.skip_host_skill_discovery=true",
+    # Current Codex needs its local host even for direct MCP tools; disabling it
+    # hides the rpent python tool as well. Shell/browser/file tools remain off.
+    "features.code_mode_host=true",
+    "memories.use_memories=false",
+    "memories.generate_memories=false",
+    "project_doc_max_bytes=0",
+    'developer_instructions=""',
+    "tools.view_image=false",
+    'web_search="disabled"',
+)
+
+
+def _codex_mcp_isolation_override(
+    mcp_url: str,
+    *,
+    submission_tool: str = PYTHON_TOOL_NAME,
+) -> str:
+    """Replace the entire ``mcp_servers`` table so only ``rpent`` is exposed.
+
+    Using a full inline table literal prevents any extra ``[mcp_servers.*]``
+    entries in ``~/.codex/config.toml`` from leaking into stateless turns.
+    """
+    return (
+        "mcp_servers={rpent={url="
+        + json.dumps(mcp_url)
+        + ",enabled_tools=["
+        + json.dumps(submission_tool)
+        + '],required=true,default_tools_approval_mode="approve",'
+        + f'tools={{{submission_tool}={{approval_mode="approve",output_token_limit=30000}}}}}}}}'
+    )
+
+
+def _discover_host_skill_files(cwd: str) -> list[Path]:
+    """Return resolved ``SKILL.md`` files under host Codex/agent skill roots."""
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    roots = (
+        codex_home / "skills",
+        Path.home() / ".agents" / "skills",
+        Path(cwd) / ".agents" / "skills",
+    )
+    seen: set[Path] = set()
+    discovered: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        # Walk explicitly so symlinked skill directories (e.g. ~/.codex/skills/*)
+        # and nested .system skills are both discovered and disabled.
+        for dirpath, _dirnames, filenames in os.walk(root, followlinks=True):
+            if "SKILL.md" in filenames:
+                resolved = (Path(dirpath) / "SKILL.md").resolve()
+                if resolved not in seen and resolved.is_file():
+                    seen.add(resolved)
+                    discovered.append(resolved)
+    discovered.sort()
+    return discovered
+
+
+def _codex_disabled_host_skills_override(cwd: str) -> str | None:
+    """Build a ``skills.config=[...]`` override disabling all host ``SKILL.md`` files."""
+    entries = [
+        f"{{ path = {json.dumps(str(path), ensure_ascii=False)}, enabled = false }}"
+        for path in _discover_host_skill_files(cwd)
+    ]
+    if not entries:
+        return None
+    return f"skills.config=[{', '.join(entries)}]"
+
+
+async def _audit_codex_input_surface(
+    codex: Any,
+    *,
+    cwd: str,
+    submission_tool: str = PYTHON_TOOL_NAME,
+    output_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Verify effective Codex config & MCP surface via raw JSON-RPC when available.
+
+    Runs once per freshly spawned real ``AsyncCodex`` instance (no-op for test
+    fakes that do not expose ``_client._sync._request_raw``). Raises
+    ``RuntimeError`` if any required isolation invariant is violated.
+    """
+    ensure_init = getattr(codex, "_ensure_initialized", None)
+    client = getattr(codex, "_client", None)
+    call_sync = getattr(client, "_call_sync", None)
+    sync_client = getattr(client, "_sync", None)
+    raw_req = getattr(sync_client, "_request_raw", None)
+    if not (callable(ensure_init) and callable(call_sync) and callable(raw_req)):
+        return None
+
+    await ensure_init()
+    cfg_resp = await call_sync(
+        raw_req, "config/read", {"includeLayers": False, "cwd": cwd}
+    )
+    config = cfg_resp.get("config", {}) if isinstance(cfg_resp, dict) else {}
+    features = config.get("features") or {}
+    missing_disabled = [
+        key
+        for key in CODEX_STATELESS_DISABLED_FEATURES
+        if features.get(key) is not False
+    ]
+    if missing_disabled:
+        raise RuntimeError(
+            "Codex input isolation audit failed: features not disabled: "
+            + ", ".join(missing_disabled)
+        )
+    if features.get("skip_host_skill_discovery") is not True:
+        raise RuntimeError(
+            "Codex input isolation audit failed: skip_host_skill_discovery is not true"
+        )
+    if features.get("code_mode_host") is not True:
+        raise RuntimeError(
+            "Codex input isolation audit failed: code_mode_host is not true"
+        )
+    memories = config.get("memories") or {}
+    if (
+        memories.get("use_memories") is not False
+        or memories.get("generate_memories") is not False
+    ):
+        raise RuntimeError("Codex input isolation audit failed: memories not disabled")
+    if config.get("web_search") != "disabled":
+        raise RuntimeError(
+            "Codex input isolation audit failed: web_search is not disabled"
+        )
+    if config.get("project_doc_max_bytes") != 0:
+        raise RuntimeError(
+            "Codex input isolation audit failed: project_doc_max_bytes is not 0"
+        )
+
+    mcp_resp = await call_sync(raw_req, "mcpServerStatus/list", {})
+    servers = mcp_resp.get("data", []) if isinstance(mcp_resp, dict) else []
+    if len(servers) != 1 or servers[0].get("name") != "rpent":
+        names = [s.get("name") for s in servers if isinstance(s, dict)]
+        raise RuntimeError(
+            f"Codex input isolation audit failed: unexpected MCP servers: {names!r}"
+        )
+    server = servers[0]
+    exposed_tools = set((server.get("tools") or {}).keys())
+    if exposed_tools != {submission_tool}:
+        raise RuntimeError(
+            f"Codex input isolation audit failed: unexpected MCP tools: {sorted(exposed_tools)!r}"
+        )
+    if server.get("resources") or server.get("resourceTemplates"):
+        raise RuntimeError(
+            "Codex input isolation audit failed: unexpected MCP resources exposed"
+        )
+
+    report: dict[str, Any] = {
+        "format": "rpent.codex_input_audit.v1",
+        "client_surface_verified": True,
+        "effective_features": {
+            key: features.get(key) for key in CODEX_STATELESS_DISABLED_FEATURES
+        },
+        "skip_host_skill_discovery": True,
+        "code_mode_host": True,
+        "memories": {"use_memories": False, "generate_memories": False},
+        "web_search": "disabled",
+        "project_doc_max_bytes": 0,
+        "developer_instructions": config.get("developer_instructions", ""),
+        "model_catalog_json": config.get("model_catalog_json"),
+        "mcp_servers": [
+            {
+                "name": "rpent",
+                "tools": sorted(exposed_tools),
+                "resource_count": 0,
+                "template_count": 0,
+            }
+        ],
+    }
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "codex_input_audit.json").write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    return report
 
 
 def _codex_retry_overrides(
@@ -358,6 +554,7 @@ class CodexStatelessBackend:
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._mcp_server: Any = None
         self._codex: Any = None
+        self._input_audit: dict[str, Any] | None = None
         self._needs_reset = False
 
         self._turn_lock = threading.Lock()
@@ -505,8 +702,11 @@ class CodexStatelessBackend:
                 sandbox=self.sandbox,
                 trace_root=None,
             )
+            skills_override = _codex_disabled_host_skills_override(step_cwd)
             extra_overrides = (
                 *_CODEX_STATELESS_OVERRIDES,
+                _codex_mcp_isolation_override(self._mcp_server.url),
+                *((skills_override,) if skills_override is not None else ()),
                 *_codex_retry_overrides(
                     base_url=self.base_url,
                     custom_provider_id=PROVIDER_ID,
@@ -514,8 +714,28 @@ class CodexStatelessBackend:
                     request_max_retries=self.request_max_retries,
                 ),
             )
+            # Drop earlier per-server mcp_servers.* and skills.config overrides
+            # from base_cfg so our full-table isolation overrides are authoritative.
+            filtered_existing = tuple(
+                item
+                for item in (getattr(base_cfg, "config_overrides", ()) or ())
+                if not item.startswith(("mcp_servers.", "skills.config="))
+            )
+            if is_dataclass(base_cfg):
+                base_cfg = replace(base_cfg, config_overrides=filtered_existing)
+            elif hasattr(base_cfg, "model_copy"):
+                base_cfg = base_cfg.model_copy(
+                    update={"config_overrides": filtered_existing}
+                )
+            else:
+                base_cfg.config_overrides = filtered_existing
             cfg = _merge_codex_overrides(base_cfg, extra_overrides)
             self._codex = openai_codex.AsyncCodex(cfg)
+            self._input_audit = await _audit_codex_input_surface(
+                self._codex,
+                cwd=step_cwd,
+                output_dir=self._output_dir,
+            )
             self._needs_reset = False
 
         return self._codex

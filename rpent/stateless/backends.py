@@ -22,6 +22,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -41,6 +42,7 @@ from rpent.planner.capabilities import (
 )
 from rpent.stateless.contracts import (
     CAPACITY_FAST_RETRY_PATTERNS,
+    DEFAULT_CODEX_POST_ACCEPT_USAGE_WAIT_S,
     DEFAULT_CODEX_REQUEST_MAX_RETRIES,
     DEFAULT_CODEX_STREAM_MAX_RETRIES,
     DEFAULT_MAX_INPUT_TOKENS,
@@ -129,6 +131,108 @@ def _image_media_type(data: bytes) -> str:
     return "image/png"
 
 
+def _image_extension(data: bytes) -> str:
+    return "jpg" if _image_media_type(data) == "image/jpeg" else "png"
+
+
+def _safe_camera_slug(meta: dict[str, Any], index: int) -> str:
+    raw = str(meta.get("camera") or f"img{index}")
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw).strip("_")
+    return slug or f"img{index}"
+
+
+def _persist_turn_images(
+    input_images_dir: Path | None,
+    output_dir: Path | None,
+    turn: int,
+    images: Sequence[TurnImage],
+) -> list[dict[str, Any]]:
+    """Save turn input images to ``input-images/turn_NNNN_*.png`` and return metadata."""
+    records: list[dict[str, Any]] = []
+    if input_images_dir is not None and images:
+        input_images_dir.mkdir(parents=True, exist_ok=True)
+    for idx, img in enumerate(images):
+        entry: dict[str, Any] = {"label": img.label, **img.meta}
+        if input_images_dir is not None:
+            slug = _safe_camera_slug(img.meta, idx)
+            ext = _image_extension(img.png_bytes)
+            path = input_images_dir / f"turn_{turn:04d}_{idx:02d}_{slug}.{ext}"
+            path.write_bytes(img.png_bytes)
+            entry["path"] = (
+                str(path.relative_to(output_dir))
+                if output_dir is not None
+                else str(path)
+            )
+        records.append(entry)
+    return records
+
+
+def _extract_reasoning_text(value: Any) -> str:
+    """Flatten Codex reasoning summary/content items into readable text."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        parts = [_extract_reasoning_text(item) for item in value]
+        return "\n".join(part for part in parts if part)
+    if isinstance(value, dict):
+        text = value.get("text")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        for key in ("summary", "content"):
+            nested = _extract_reasoning_text(value.get(key))
+            if nested:
+                return nested
+    return ""
+
+
+def _read_int_any(mapping: Any, *keys: str) -> int:
+    from rpent.planner.utils.sdk import get_field
+
+    for key in keys:
+        val = get_field(mapping, key)
+        if val is not None:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                continue
+    return 0
+
+
+def _extract_usage_tuple(usage: Any) -> tuple[int, int, int, int]:
+    """Extract ``(input, cached_input, output, reasoning_output)`` from token usage."""
+    from rpent.planner.utils.sdk import get_field
+
+    if usage is None:
+        return (0, 0, 0, 0)
+    total = (
+        get_field(usage, "total")
+        or get_field(usage, "total_token_usage")
+        or get_field(usage, "totalTokenUsage")
+    )
+    last = (
+        get_field(usage, "last")
+        or get_field(usage, "last_token_usage")
+        or get_field(usage, "lastTokenUsage")
+    )
+    candidates = [c for c in (total, last) if c is not None]
+    if not candidates:
+        candidates = [usage]
+    for candidate in candidates:
+        tup = (
+            _read_int_any(candidate, "input_tokens", "inputTokens"),
+            _read_int_any(candidate, "cached_input_tokens", "cachedInputTokens"),
+            _read_int_any(candidate, "output_tokens", "outputTokens"),
+            _read_int_any(
+                candidate, "reasoning_output_tokens", "reasoningOutputTokens"
+            ),
+        )
+        if any(tup):
+            return tup
+    return (0, 0, 0, 0)
+
+
 def _merge_codex_overrides(cfg: Any, extra: Sequence[str]) -> Any:
     existing = tuple(getattr(cfg, "config_overrides", ()) or ())
     merged = (*existing, *extra)
@@ -196,6 +300,7 @@ class CodexStatelessBackend:
         capacity_retry_patterns: Sequence[str] = CAPACITY_FAST_RETRY_PATTERNS,
         stream_max_retries: int | None = DEFAULT_CODEX_STREAM_MAX_RETRIES,
         request_max_retries: int | None = DEFAULT_CODEX_REQUEST_MAX_RETRIES,
+        post_accept_usage_wait_s: float = DEFAULT_CODEX_POST_ACCEPT_USAGE_WAIT_S,
     ) -> None:
         if reasoning_effort not in REASONING_EFFORTS:
             raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
@@ -203,6 +308,12 @@ class CodexStatelessBackend:
             raise ValueError(f"unsupported sandbox: {sandbox}")
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("timeout_s must be finite and positive")
+        if (
+            isinstance(post_accept_usage_wait_s, bool)
+            or not math.isfinite(post_accept_usage_wait_s)
+            or post_accept_usage_wait_s < 0
+        ):
+            raise ValueError("post_accept_usage_wait_s must be finite and non-negative")
         if stream_max_retries is not None and (
             type(stream_max_retries) is not int or stream_max_retries < 0
         ):
@@ -230,9 +341,14 @@ class CodexStatelessBackend:
         self.capacity_retry_patterns = tuple(capacity_retry_patterns)
         self.stream_max_retries = stream_max_retries
         self.request_max_retries = request_max_retries
+        self.post_accept_usage_wait_s = float(post_accept_usage_wait_s)
         self._explicit_cwd = str(Path(cwd).resolve()) if cwd is not None else None
+        self._output_dir = Path(output_dir) if output_dir is not None else None
+        self._input_images_dir = (
+            self._output_dir / "input-images" if self._output_dir is not None else None
+        )
         self._submission_dir = (
-            Path(output_dir) / "submissions" if output_dir is not None else None
+            self._output_dir / "submissions" if self._output_dir is not None else None
         )
         self._submission = CodeSubmission(self._submission_dir)
 
@@ -491,7 +607,7 @@ class CodexStatelessBackend:
         from openai_codex.generated.v2_all import ReasoningEffort
 
         from rpent.planner.codex import _SANDBOX_MODES, _status
-        from rpent.planner.utils.sdk import get_field, int_field, jsonable, unwrap
+        from rpent.planner.utils.sdk import get_field, jsonable, unwrap
 
         started = time.monotonic()
         loop = asyncio.get_running_loop()
@@ -510,6 +626,9 @@ class CodexStatelessBackend:
         reasoning_output_tokens = 0
         requests = 0
         seen_usage: set[tuple[int, int, int, int]] = set()
+        usage_detail: dict[str, Any] | None = None
+        reasoning_items: list[dict[str, Any]] = []
+        reasoning_deltas: dict[str, list[str]] = {}
         agent_texts: list[str] = []
         stream_error: str | None = None
         stream_error_payload: Any = None
@@ -522,27 +641,38 @@ class CodexStatelessBackend:
 
         def _update_usage(usage: Any) -> bool:
             nonlocal input_tokens, cached_input_tokens, output_tokens
-            nonlocal reasoning_output_tokens, requests
+            nonlocal reasoning_output_tokens, requests, usage_detail
             if usage is None:
                 return False
-            total = get_field(usage, "total", usage)
-            inp = int_field(total, "input_tokens")
-            cached = int_field(total, "cached_input_tokens")
-            out = int_field(total, "output_tokens")
-            reasoning = int_field(total, "reasoning_output_tokens")
-            key = (inp, cached, out, reasoning)
+            dumped = jsonable(usage)
+            if isinstance(dumped, dict) and dumped:
+                usage_detail = dumped
+            key = _extract_usage_tuple(usage)
             if not any(key) or key in seen_usage:
                 return False
             seen_usage.add(key)
-            input_tokens = inp
-            cached_input_tokens = cached
-            output_tokens = out
-            reasoning_output_tokens = reasoning
+            (
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                reasoning_output_tokens,
+            ) = key
             requests += 1
             return True
 
+        saved_images: list[dict[str, Any]] = []
         turn_inputs: list[Any] = [openai_codex.TextInput(user_text)]
         if images and not self.no_images:
+            saved_images = _persist_turn_images(
+                self._input_images_dir,
+                self._output_dir,
+                turn,
+                images,
+            )
+            # Keep ImageInput(data URL) rather than LocalImageInput so the model
+            # always receives exact in-memory PNG bytes independent of Codex
+            # read-only sandbox / cwd path handling, while still persisting every
+            # turn's input images to stateless/input-images/turn_NNNN_*.png.
             for img in images:
                 if img.label:
                     turn_inputs.append(openai_codex.TextInput(img.label))
@@ -669,7 +799,20 @@ class CodexStatelessBackend:
 
             stream_iter = aiter(active_turn.stream())
             accepted_confirmed = False
+            pending_interrupt_deadline: float | None = None
             post_interrupt_deadline: float | None = None
+
+            async def _trigger_post_accept_interrupt() -> None:
+                nonlocal interrupted_after_accept, pending_interrupt_deadline
+                nonlocal post_interrupt_deadline
+                if interrupted_after_accept:
+                    return
+                pending_interrupt_deadline = None
+                await self._safe_interrupt(active_turn)
+                interrupted_after_accept = True
+                post_interrupt_deadline = min(
+                    deadline, loop.time() + _POST_INTERRUPT_TIMEOUT_S
+                )
 
             while True:
                 if cancel_event.is_set():
@@ -684,24 +827,45 @@ class CodexStatelessBackend:
                         method = str(get_field(event, "method", ""))
                         payload = get_field(event, "payload")
                         if method == "thread/tokenUsage/updated":
-                            _update_usage(get_field(payload, "token_usage"))
+                            _update_usage(
+                                get_field(payload, "token_usage")
+                                or get_field(payload, "tokenUsage")
+                            )
                         elif method == "turn/completed":
                             turn_finished = True
-                            terminal_status = _status(get_field(payload, "turn"))
+                            turn_obj = get_field(payload, "turn")
+                            terminal_status = _status(turn_obj)
+                            _update_usage(
+                                get_field(turn_obj, "token_usage")
+                                or get_field(turn_obj, "usage")
+                            )
                             break
                     break
 
-                wait_deadline = (
-                    post_interrupt_deadline
-                    if interrupted_after_accept and post_interrupt_deadline is not None
-                    else deadline
-                )
+                if interrupted_after_accept and post_interrupt_deadline is not None:
+                    wait_deadline = post_interrupt_deadline
+                elif (
+                    accepted_confirmed
+                    and not interrupted_after_accept
+                    and pending_interrupt_deadline is not None
+                ):
+                    wait_deadline = pending_interrupt_deadline
+                else:
+                    wait_deadline = deadline
 
                 try:
                     ok, event = await _next_with_cancel(stream_iter, wait_deadline)
                 except StopAsyncIteration:
                     break
                 except asyncio.TimeoutError:
+                    if (
+                        accepted_confirmed
+                        and not interrupted_after_accept
+                        and pending_interrupt_deadline is not None
+                        and loop.time() < deadline
+                    ):
+                        await _trigger_post_accept_interrupt()
+                        continue
                     timed_out = True
                     self._needs_reset = True
                     if not interrupted_after_accept:
@@ -715,10 +879,35 @@ class CodexStatelessBackend:
                 payload = get_field(event, "payload")
 
                 if method == "thread/tokenUsage/updated":
-                    _update_usage(get_field(payload, "token_usage"))
+                    _update_usage(
+                        get_field(payload, "token_usage")
+                        or get_field(payload, "tokenUsage")
+                    )
+                    if (
+                        accepted_confirmed
+                        and not interrupted_after_accept
+                        and seen_usage
+                    ):
+                        await _trigger_post_accept_interrupt()
+                    continue
+
+                if method in {
+                    "item/reasoning/summaryTextDelta",
+                    "item/reasoning/textDelta",
+                }:
+                    delta = get_field(payload, "delta")
+                    if isinstance(delta, str) and delta:
+                        item_key = str(
+                            get_field(payload, "item_id")
+                            or get_field(payload, "itemId")
+                            or "_default"
+                        )
+                        reasoning_deltas.setdefault(item_key, []).append(delta)
                     continue
 
                 if method == "item/started":
+                    if accepted_confirmed and not interrupted_after_accept:
+                        await _trigger_post_accept_interrupt()
                     continue
 
                 if method == "item/completed":
@@ -728,6 +917,31 @@ class CodexStatelessBackend:
                         text = str(get_field(item, "text", "")).strip()
                         if text:
                             agent_texts.append(text)
+                    elif item_type == "reasoning":
+                        item_id = get_field(item, "id")
+                        raw_summary = jsonable(get_field(item, "summary"))
+                        raw_content = jsonable(get_field(item, "content"))
+                        delta_text = "".join(
+                            reasoning_deltas.pop(str(item_id), [])
+                            if item_id is not None
+                            else []
+                        ).strip()
+                        text = (
+                            _extract_reasoning_text(raw_summary)
+                            or _extract_reasoning_text(raw_content)
+                            or delta_text
+                        )
+                        entry: dict[str, Any] = {}
+                        if item_id is not None:
+                            entry["id"] = str(item_id)
+                        if text:
+                            entry["text"] = text
+                        if raw_summary:
+                            entry["summary"] = raw_summary
+                        if raw_content:
+                            entry["content"] = raw_content
+                        if entry:
+                            reasoning_items.append(entry)
                     elif (
                         item_type == "mcpToolCall"
                         and str(get_field(item, "server", "")) == "rpent"
@@ -742,11 +956,13 @@ class CodexStatelessBackend:
                     ):
                         accepted_confirmed = True
                         accepted_tool_call_id = str(get_field(item, "id", "")) or None
-                        await self._safe_interrupt(active_turn)
-                        interrupted_after_accept = True
-                        post_interrupt_deadline = min(
-                            deadline, loop.time() + _POST_INTERRUPT_TIMEOUT_S
-                        )
+                        if seen_usage or self.post_accept_usage_wait_s <= 0:
+                            await _trigger_post_accept_interrupt()
+                        else:
+                            pending_interrupt_deadline = min(
+                                deadline,
+                                loop.time() + self.post_accept_usage_wait_s,
+                            )
                     continue
 
                 if method in {"error", "fatal"}:
@@ -789,6 +1005,10 @@ class CodexStatelessBackend:
                     turn_finished = True
                     turn_obj = get_field(payload, "turn")
                     terminal_status = _status(turn_obj)
+                    _update_usage(
+                        get_field(turn_obj, "token_usage")
+                        or get_field(turn_obj, "usage")
+                    )
                     if terminal_status == "failed":
                         err_obj = get_field(turn_obj, "error")
                         turn_failed_payload = err_obj
@@ -846,13 +1066,28 @@ class CodexStatelessBackend:
                 self._active_turn = None
                 self._cancel_event = None
 
+        for item_key, parts in reasoning_deltas.items():
+            text = "".join(parts).strip()
+            if text:
+                entry = {"text": text, "partial": True}
+                if item_key != "_default":
+                    entry["id"] = item_key
+                reasoning_items.append(entry)
+
         elapsed = time.monotonic() - started
-        meta = {
+        meta: dict[str, Any] = {
             "thread_id": thread_id,
             "turn_id": turn_id,
             "terminal_status": terminal_status,
             "retries": retry_count,
+            "usage_observed": bool(seen_usage),
         }
+        if saved_images:
+            meta["input_images"] = saved_images
+        if reasoning_items:
+            meta["reasoning"] = reasoning_items
+        if usage_detail:
+            meta["usage_detail"] = usage_detail
         if cancel_event.is_set():
             return BackendTurnResult(
                 code=None,

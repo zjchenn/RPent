@@ -23,7 +23,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from rpent.dashboard.events import DashboardEventSink
@@ -51,9 +51,22 @@ REASONING_EFFORTS = ("none", "low", "medium", "high", "xhigh")
 CODEX_SANDBOX_CHOICES = ("read-only", "workspace-write", "full-access")
 
 
-def resolve_model(planner: str, model: str | None) -> str | None:
+def resolve_model(
+    planner: str,
+    model: str | None,
+    *,
+    stateless_backend: str = "codex",
+) -> str | None:
     """Resolve the model using the planner's explicit/environment precedence."""
-    return model or (os.environ.get("CODEX_MODEL") if planner == "codex" else None)
+    if model:
+        return model
+    if planner == "codex":
+        return os.environ.get("CODEX_MODEL")
+    if planner == "stateless" and stateless_backend == "codex":
+        from rpent.stateless.backends import DEFAULT_CODEX_STATELESS_MODEL
+
+        return os.environ.get("CODEX_MODEL") or DEFAULT_CODEX_STATELESS_MODEL
+    return None
 
 
 def add_mcp_prefix(name: str) -> str:
@@ -321,6 +334,16 @@ def build_planner(
     dashboard_events: DashboardEventSink,
     no_images: bool = False,
     interactive: bool = False,
+    stateless_backend: str = "codex",
+    max_cells: int = 120,
+    max_input_tokens: int = 300_000,
+    stateless_tool_choice: str | None = None,
+    turn_retries: int = 3,
+    capacity_fast_retries: int = 5,
+    turn_retry_backoff_s: float = 30.0,
+    wall_timeout_s: float | None = None,
+    codex_stream_max_retries: int | None = 0,
+    model_overrides: Any = None,
 ) -> Planner:
     """Build a planner and optional subagent sharing its model and credentials."""
     from rpent.planner.subagents import validate_subagent
@@ -348,6 +371,69 @@ def build_planner(
             timeout_s=api_timeout_s,
             interactive=interactive,
             subagent_name=subagent,
+            model_overrides=model_overrides,
+        )
+    if planner_type == "stateless":
+        from rpent.stateless import (
+            ApiStatelessBackend,
+            CodexStatelessBackend,
+            StatelessCodeLoop,
+        )
+
+        stateless_dir = Path(output_dir) / "stateless"
+        if stateless_backend == "codex":
+            turn_timeout_s = (
+                float(planner_timeout_s)
+                if planner_timeout_s is not None
+                else float(os.environ.get("CODEX_TIMEOUT_S", "1800"))
+            )
+            codex_retries = (
+                None
+                if codex_stream_max_retries is None or codex_stream_max_retries < 0
+                else codex_stream_max_retries
+            )
+            backend: Any = CodexStatelessBackend(
+                model=model,
+                reasoning_effort=reasoning_effort,
+                timeout_s=turn_timeout_s,
+                sandbox="read-only",
+                no_images=no_images,
+                output_dir=stateless_dir,
+                stream_max_retries=codex_retries,
+                request_max_retries=codex_retries,
+            )
+        elif stateless_backend == "api":
+            api_model = build_api_model(model, base_url)
+            turn_timeout_s = (
+                float(planner_timeout_s)
+                if planner_timeout_s is not None
+                else float(os.environ.get("CELL_TIMEOUT_S", "600"))
+            )
+            backend = ApiStatelessBackend(
+                model=api_model,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+                tool_choice=stateless_tool_choice,
+                model_overrides=model_overrides,
+                max_input_tokens=max_input_tokens,
+                no_images=no_images,
+                timeout_s=turn_timeout_s,
+                output_dir=stateless_dir,
+            )
+        else:
+            raise ValueError(f"unknown stateless_backend: {stateless_backend}")
+        return StatelessCodeLoop(
+            backend=backend,
+            output_dir=output_dir,
+            max_cells=max_cells,
+            max_input_tokens=max_input_tokens,
+            turn_timeout_s=turn_timeout_s,
+            wall_timeout_s=wall_timeout_s,
+            turn_retries=turn_retries,
+            capacity_fast_retries=capacity_fast_retries,
+            turn_retry_backoff_s=turn_retry_backoff_s,
+            dashboard_events=dashboard_events,
+            no_images=no_images,
         )
     if planner_type == "claude_code":
         from rpent.planner.claude_code import ClaudeCodePlanner

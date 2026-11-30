@@ -254,7 +254,7 @@ class _Data:
 
 def main() -> None:
     """Serve sequential cells until the host closes its pipe or kills the worker."""
-    sys.path.append("/packages")
+    sys.path.append(os.environ.get("RPENT_WORKER_PACKAGES", "/packages"))
     channel = _Channel()
     channel.send({"kind": "ready"})
     namespace: dict[str, Any] = {"__name__": "__policy__"}

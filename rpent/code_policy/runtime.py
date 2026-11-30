@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import enum
 import math
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -25,7 +27,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from rpent.code_policy.sandbox import worker_command
+from rpent.code_policy.sandbox import worker_launch_spec
 from rpent.code_policy.worker import encode_message, read_message
 
 MAX_SOURCE_BYTES = 64 * 1024
@@ -76,6 +78,7 @@ class CodeSession:
         self._condition = threading.Condition()
         self._state = _State.IDLE
         self._process: subprocess.Popen[bytes] | None = None
+        self._kill_process_group = False
         self._interruption: str | None = None
         self._timed_out = False
         self._cell = 0
@@ -97,13 +100,17 @@ class CodeSession:
         # Called under the state lock so cancel cannot miss a newly started worker.
         scratch = self._workspace / "scratch"
         scratch.mkdir(parents=True, exist_ok=True)
+        command, popen_kwargs = worker_launch_spec(scratch)
+        cwd = popen_kwargs.pop("cwd", self._workspace)
+        self._kill_process_group = bool(popen_kwargs.get("start_new_session"))
         with (self._workspace / "worker.stderr.log").open("ab") as diagnostics:
             process = subprocess.Popen(
-                worker_command(scratch),
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=diagnostics,
-                cwd=self._workspace,
+                cwd=cwd,
+                **popen_kwargs,
             )
         self._process = process
         return process
@@ -125,7 +132,13 @@ class CodeSession:
             self._interruption = reason
             self._timed_out = timeout
             if self._process is not None and self._process.poll() is None:
-                self._process.kill()
+                if self._kill_process_group:
+                    try:
+                        os.killpg(self._process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    self._process.kill()
         if self._on_interrupt is not None:
             self._on_interrupt()
 

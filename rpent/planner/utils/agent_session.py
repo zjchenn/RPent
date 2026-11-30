@@ -269,7 +269,7 @@ async def run_agent(
                 await session_task
             if artifacts.stop_reason == "tool_limit":
                 await asyncio.wait_for(
-                    asyncio.to_thread(toolkit.wait_for_calls),
+                    asyncio.to_thread(toolkit.wait_for_calls, budgeted_only=True),
                     timeout=max(0, deadline - loop.time()),
                 )
             error = session.error

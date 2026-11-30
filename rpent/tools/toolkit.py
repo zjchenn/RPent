@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 @dataclass(eq=False)
 class _ToolOperation:
     readonly: bool
+    charge_budget: bool
     _condition: threading.Condition
     cancel_event: threading.Event = field(default_factory=threading.Event)
     _cancel_callbacks: list[Callable[[], None]] = field(default_factory=list)
@@ -103,20 +104,28 @@ class _Scheduler:
         self.limit: int | None = None
         self.calls = 0
 
-    def acquire(self, *, readonly: bool) -> _ToolOperation:
+    def acquire(self, *, readonly: bool, charge_budget: bool) -> _ToolOperation:
         with self.condition:
             if self.closed:
                 raise ToolCancelled("Toolkit is closed.")
             if self.paused:
                 raise ToolCancelled("Tool calls are paused.")
-            call = _ToolOperation(readonly=readonly, _condition=self.condition)
+            call = _ToolOperation(
+                readonly=readonly,
+                charge_budget=charge_budget,
+                _condition=self.condition,
+            )
             self.pending.append(call)
             self.condition.notify_all()
             try:
                 while True:
                     if call.cancel_event.is_set():
                         raise ToolCancelled("tool operation interrupted")
-                    if self.limit is not None and self.calls >= self.limit:
+                    if (
+                        charge_budget
+                        and self.limit is not None
+                        and self.calls >= self.limit
+                    ):
                         raise ToolLimitExceeded("RPent tool-call budget exhausted.")
                     exclusive = next(
                         (item for item in self.pending if not item.readonly), None
@@ -128,7 +137,8 @@ class _Scheduler:
                     ) or (not readonly and not self.active and call is exclusive):
                         self.pending.remove(call)
                         self.active.add(call)
-                        self.calls += 1
+                        if charge_budget:
+                            self.calls += 1
                         return call
                     self.condition.wait()
             except BaseException:
@@ -202,6 +212,9 @@ class Toolkit:
         self._state = state
         self._memory = memory
         self._scheduler = _Scheduler()
+        self._charge_tool_budget: ContextVar[bool] = ContextVar(
+            "charge_tool_budget", default=True
+        )
         self._register_common_tools()
 
     # ------------------------------------------------------------------
@@ -329,30 +342,56 @@ class Toolkit:
 
     @property
     def tool_calls_used(self) -> int:
-        """Return admitted calls, including calls whose execution failed."""
+        """Return budgeted calls, including calls whose execution failed."""
         with self._scheduler.condition:
             return self._scheduler.calls
 
     @property
     def tool_limit_reached(self) -> bool:
-        """Whether this task can no longer admit tool calls."""
+        """Whether this task can no longer admit budgeted tool calls."""
         with self._scheduler.condition:
             return (
                 self._scheduler.limit is not None
                 and self._scheduler.calls >= self._scheduler.limit
             )
 
-    def wait_for_calls(self) -> None:
-        """Drain admitted operations without cancelling them."""
+    def wait_for_calls(self, *, budgeted_only: bool = False) -> None:
+        """Wait for queued and active calls to finish without cancelling them.
+
+        Args:
+            budgeted_only: Wait only for calls charged to the task's budget.
+                Background calls still need cancellation and drain at shutdown.
+        """
         with self._scheduler.condition:
             self._scheduler.condition.wait_for(
-                lambda: not self._scheduler.active and not self._scheduler.pending
+                lambda: (
+                    not any(
+                        not budgeted_only or call.charge_budget
+                        for call in (*self._scheduler.active, *self._scheduler.pending)
+                    )
+                )
             )
 
     @contextmanager
+    def tool_budget_scope(self, *, charge: bool) -> Iterator[None]:
+        """Choose budget accounting for this context without changing scheduling.
+
+        Args:
+            charge: Whether calls in this context consume the task's budget.
+                Child tasks and ``asyncio.to_thread`` inherit the setting.
+        """
+        token = self._charge_tool_budget.set(charge)
+        try:
+            yield
+        finally:
+            self._charge_tool_budget.reset(token)
+
+    @contextmanager
     def tool_operation(self, *, readonly: bool) -> Iterator[None]:
-        """Schedule an adapter-owned tool under the same budget and cancellation."""
-        operation = self._scheduler.acquire(readonly=readonly)
+        """Schedule an adapter-owned tool under the current budget scope."""
+        operation = self._scheduler.acquire(
+            readonly=readonly, charge_budget=self._charge_tool_budget.get()
+        )
         token = _current_operation.set(operation)
         try:
             yield
@@ -387,7 +426,9 @@ class Toolkit:
         kwargs.update(parameters.model_extra or {})
 
         try:
-            operation = self._scheduler.acquire(readonly=tool.readonly)
+            operation = self._scheduler.acquire(
+                readonly=tool.readonly, charge_budget=self._charge_tool_budget.get()
+            )
         except ToolLimitExceeded as exc:
             return ToolResult(data={"error": str(exc), "code": "tool_limit"})
         except ToolCancelled as exc:

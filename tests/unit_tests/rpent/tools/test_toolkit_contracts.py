@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -29,6 +30,7 @@ from rpent.memory import MemoryManager
 from rpent.memory import manager as memory_module
 from rpent.session import EnvState
 from rpent.tools import Toolkit, ToolResult, common, iter_tools, tool
+from rpent.tools.toolkit import ToolLimitExceeded
 
 
 class _RecordingEventSink:
@@ -125,6 +127,68 @@ def test_tool_budget_is_atomic_and_survives_resume(tmp_path, readonly):
     assert toolkit.tool_calls_used == 0
     toolkit.execute_tool("inspect_scene", {})
     assert toolkit.tool_calls_used == 1
+
+
+@pytest.mark.parametrize("adapter_owned", [False, True])
+def test_tool_budget_scope_excludes_calls_and_restores_parent_budget(
+    tmp_path, adapter_owned
+):
+    toolkit = _ContractToolkit(tmp_path)
+    toolkit.set_tool_budget(1)
+
+    def call():
+        if adapter_owned:
+            with toolkit.tool_operation(readonly=True):
+                return ToolResult(data={"ready": True})
+        return toolkit.execute_tool("list_dir", {"path": str(tmp_path)})
+
+    with toolkit.tool_budget_scope(charge=False):
+        assert not call().is_error
+        assert not call().is_error
+    assert toolkit.tool_calls_used == 0
+    assert not toolkit.tool_limit_reached
+    assert not call().is_error
+    assert toolkit.tool_calls_used == 1
+    with toolkit.tool_budget_scope(charge=False):
+        assert not call().is_error
+    assert toolkit.tool_calls_used == 1
+    assert toolkit.tool_limit_reached
+    if adapter_owned:
+        with pytest.raises(ToolLimitExceeded):
+            call()
+    else:
+        assert call().data["code"] == "tool_limit"
+
+
+def test_tool_budget_scope_is_local_to_async_task_and_toolkit(tmp_path):
+    toolkit = _ContractToolkit(tmp_path / "primary")
+    other = _ContractToolkit(tmp_path / "other")
+    toolkit.set_tool_budget(1)
+    other.set_tool_budget(1)
+
+    async def scenario():
+        release = asyncio.Event()
+
+        async def child():
+            await release.wait()
+            return await asyncio.to_thread(
+                toolkit.execute_tool, "list_dir", {"path": str(tmp_path)}
+            )
+
+        with toolkit.tool_budget_scope(charge=False):
+            worker = asyncio.create_task(child())
+            assert not other.execute_tool("list_dir", {"path": str(tmp_path)}).is_error
+        assert other.tool_calls_used == 1
+        assert not toolkit.execute_tool("list_dir", {"path": str(tmp_path)}).is_error
+        release.set()
+        assert not (await worker).is_error
+        assert toolkit.tool_calls_used == 1
+        assert (
+            toolkit.execute_tool("list_dir", {"path": str(tmp_path)}).data["code"]
+            == "tool_limit"
+        )
+
+    asyncio.run(scenario())
 
 
 def test_toolkit_and_common_tools_require_memory() -> None:
@@ -543,8 +607,10 @@ def test_toolkit_cleans_up_operation_after_handler_failure(tmp_path: Path) -> No
 
 
 @pytest.mark.timeout(5)
+@pytest.mark.parametrize("charge", [False, True])
 def test_toolkit_cooperatively_cancels_and_cleans_up_active_operation(
     tmp_path: Path,
+    charge: bool,
 ) -> None:
     toolkit = _ContractToolkit(tmp_path)
     started = threading.Event()
@@ -559,8 +625,13 @@ def test_toolkit_cooperatively_cancels_and_cleans_up_active_operation(
         return ToolResult(data={"unexpected": True})
 
     toolkit.add_tool(cancellable)
+
+    def run():
+        with toolkit.tool_budget_scope(charge=charge):
+            results.append(toolkit.execute_tool("cancellable", {}))
+
     worker = threading.Thread(
-        target=lambda: results.append(toolkit.execute_tool("cancellable", {})),
+        target=run,
         daemon=True,
     )
     worker.start()
@@ -572,6 +643,7 @@ def test_toolkit_cooperatively_cancels_and_cleans_up_active_operation(
         worker.join(2)
 
     assert not worker.is_alive()
+    assert toolkit.tool_calls_used == int(charge)
     assert results[0].data["code"] == "tool_cancelled"
     assert results[0].data["interrupted"] is True
     assert results[0].data["error"] == "tool operation interrupted"
@@ -586,7 +658,10 @@ def test_toolkit_cooperatively_cancels_and_cleans_up_active_operation(
     ).data.get("_finish", False)
 
 
-def test_common_file_read_waits_for_write_without_state_capture(tmp_path, monkeypatch):
+@pytest.mark.parametrize("charge_read", [False, True])
+def test_common_file_read_waits_for_write_without_state_capture(
+    tmp_path, monkeypatch, charge_read
+):
     from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
     toolkit = _ContractToolkit(tmp_path)
@@ -605,7 +680,8 @@ def test_common_file_read_waits_for_write_without_state_capture(tmp_path, monkey
 
     def read_file():
         reading.set()
-        return toolkit.execute_tool("read_text_file", {"path": str(path)})
+        with toolkit.tool_budget_scope(charge=charge_read):
+            return toolkit.execute_tool("read_text_file", {"path": str(path)})
 
     monkeypatch.setattr(Path, "write_text", paused_write)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -625,6 +701,7 @@ def test_common_file_read_waits_for_write_without_state_capture(tmp_path, monkey
         assert not write.result(timeout=3).is_error
         assert read.result(timeout=3).data["content"] == "complete"
     assert toolkit.capture_calls == []
+    assert toolkit.tool_calls_used == 1 + int(charge_read)
 
 
 @pytest.mark.parametrize(

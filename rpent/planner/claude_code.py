@@ -54,7 +54,7 @@ from rpent.planner.base import (
 from rpent.planner.check import redact_secrets
 from rpent.planner.utils.agent_runtime import AgentArtifacts, short_json, write_jsonl
 from rpent.planner.utils.agent_session import TerminalInteraction
-from rpent.planner.utils.http_mcp_server import mcp_result
+from rpent.planner.utils.http_mcp_server import HttpMcpServer, mcp_result
 from rpent.planner.utils.sdk import get_field, jsonable
 from rpent.session import MissingInfo, Payload
 from rpent.session.claude_capture import ClaudeTraceCapture
@@ -67,6 +67,7 @@ from rpent.utils.templates import substitute
 logger = get_logger("claude")
 
 _MAX_STREAM_BUFFER_BYTES = 8 * 1024 * 1024
+_SUBAGENT_TOOL_PREFIX = "mcp__rpent_subagent__"
 
 # ---------------------------------------------------------------------------
 # Public backend
@@ -165,6 +166,7 @@ class ClaudeCodePlanner(Planner):
         error = None
         reader = None
         with (
+            contextlib.ExitStack() as servers,
             artifacts.output_path.open("w") as output,
             artifacts.raw_stream_path.open("w") as raw,
         ):
@@ -190,6 +192,22 @@ class ClaudeCodePlanner(Planner):
                     )
                 )
 
+            options = self._build_options(
+                claude_agent_sdk,
+                toolkit=toolkit,
+                on_tool_result=lambda name, result: driver.observe_tool_result(
+                    name, result
+                ),
+                run_id=run_id,
+            )
+
+            def capture_source_ids(meta: dict[str, Any]) -> dict[str, str]:
+                source_ids = {"claude.run_id": run_id} if run_id is not None else {}
+                tool_use_id = meta.get("claudecode/toolUseId")
+                if isinstance(tool_use_id, str) and tool_use_id:
+                    source_ids["claude.tool_use_id"] = tool_use_id
+                return source_ids
+
             control = (
                 PlannerInteractionControl(
                     interaction=interaction,
@@ -203,14 +221,25 @@ class ClaudeCodePlanner(Planner):
                 else None
             )
             try:
-                options = self._build_options(
-                    claude_agent_sdk,
-                    toolkit=toolkit,
-                    on_tool_result=lambda name, result: driver.observe_tool_result(
-                        name, result
-                    ),
-                    run_id=run_id,
-                )
+                if self._subagent_name is not None:
+                    for definition in options.agents.values():
+                        server = HttpMcpServer(
+                            toolkit,
+                            allowed_tools=tuple(
+                                name.removeprefix(_SUBAGENT_TOOL_PREFIX)
+                                for name in definition.tools
+                                if name.startswith(_SUBAGENT_TOOL_PREFIX)
+                            ),
+                            charge_tool_budget=False,
+                            capture_source_ids=capture_source_ids,
+                        )
+                        servers.callback(server.stop)
+                        await _wait_for_cleanup(
+                            asyncio.create_task(asyncio.to_thread(server.start))
+                        )
+                        definition.mcpServers = [
+                            {"rpent_subagent": {"type": "http", "url": server.url}}
+                        ]
                 if run_id is not None:
                     capture = ClaudeTraceCapture(toolkit.state, run_id, prompt, options)
                 driver = _ClaudeSessionDriver(
@@ -285,6 +314,13 @@ class ClaudeCodePlanner(Planner):
             name, definition = build_claude_subagent(
                 self._subagent_name, sdk, toolkit=toolkit, model=self._subagent_model
             )
+            definition.tools = [
+                f"{_SUBAGENT_TOOL_PREFIX}{strip_mcp_prefix(tool_name)}"
+                if tool_name.startswith("mcp__rpent__")
+                else tool_name
+                for tool_name in definition.tools
+            ]
+            allowed.extend(definition.tools)
             agents = {name: definition}
             if "Agent" not in builtins:
                 builtins.append("Agent")
@@ -375,7 +411,9 @@ class _ClaudeSessionDriver:
                 for task in done:
                     await task
                 if self._finished.is_set():
-                    await asyncio.to_thread(self._toolkit.wait_for_calls)
+                    await asyncio.to_thread(
+                        self._toolkit.wait_for_calls, budgeted_only=True
+                    )
             finally:
                 if self._control is not None:
                     self._control.end()

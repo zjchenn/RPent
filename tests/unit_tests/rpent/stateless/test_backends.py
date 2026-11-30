@@ -573,7 +573,13 @@ def test_codex_backend_ephemeral_threads_immediate_interrupt_and_confirmation(
                     }
                 },
             },
-            {"method": "turn/completed", "payload": {"turn": {"status": "completed"}}},
+            # If Codex begins another item before usage arrives, interrupt immediately
+            # to prevent a second sampling request.
+            {"method": "item/started", "payload": {"item": {"type": "agentMessage"}}},
+            {
+                "method": "turn/completed",
+                "payload": {"turn": {"status": "interrupted"}},
+            },
         ]
 
     turn_events_queue.extend([_turn1_script, _turn2_script])
@@ -1364,3 +1370,225 @@ def test_codex_backend_classifies_direct_failures_with_stream_retries_disabled(
     assert res.retryable is expected_retryable
     assert res.metadata.get("retry_kind") == expected_kind
     assert res.metadata["non_retryable"] is (not expected_retryable)
+
+
+def test_codex_backend_persists_input_images_reasoning_and_delayed_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    asyncio_mod, _ = _install_fake_codex_sdk(monkeypatch, None)
+    recorded_inputs: list[Any] = []
+    interrupt_calls: list[str] = []
+
+    class _DelayedUsageTurn:
+        id = "turn_obs_1"
+
+        async def interrupt(self) -> None:
+            interrupt_calls.append(self.id)
+
+        async def stream(self):
+            yield {
+                "method": "item/reasoning/summaryTextDelta",
+                "payload": {"item_id": "rs_1", "delta": "Inspecting wrist view..."},
+            }
+            yield {
+                "method": "item/completed",
+                "payload": {
+                    "item": {
+                        "type": "reasoning",
+                        "id": "rs_1",
+                        "summary": [{"type": "summary_text", "text": "Align gripper"}],
+                    }
+                },
+            }
+            backend._submission.submit("python", {"code": "x = 42"})
+            yield {
+                "method": "item/completed",
+                "payload": {
+                    "item": {
+                        "type": "mcpToolCall",
+                        "server": "rpent",
+                        "tool": "python",
+                        "id": "call_obs_1",
+                        "status": "completed",
+                        "arguments": {"code": "x = 42"},
+                    }
+                },
+            }
+            # Simulate thread/tokenUsage/updated arriving shortly AFTER item/completed
+            # (with zero total but populated last, verifying fallback + grace wait).
+            await asyncio_mod.sleep(0.03)
+            yield {
+                "method": "thread/tokenUsage/updated",
+                "payload": {
+                    "token_usage": {
+                        "total": {
+                            "input_tokens": 0,
+                            "cached_input_tokens": 0,
+                            "output_tokens": 0,
+                            "reasoning_output_tokens": 0,
+                        },
+                        "last": {
+                            "input_tokens": 2500,
+                            "cached_input_tokens": 1200,
+                            "output_tokens": 180,
+                            "reasoning_output_tokens": 140,
+                        },
+                        "model_context_window": 272000,
+                    }
+                },
+            }
+            yield {
+                "method": "turn/completed",
+                "payload": {"turn": {"status": "interrupted"}},
+            }
+
+    class _FakeThread:
+        id = "th_obs_1"
+
+        async def turn(self, inputs, **kwargs):
+            recorded_inputs.append(list(inputs))
+            return _DelayedUsageTurn()
+
+    class _FakeCodex:
+        def __init__(self, cfg) -> None:
+            pass
+
+        async def thread_start(self, **kwargs):
+            return _FakeThread()
+
+        async def close(self) -> None:
+            pass
+
+    sys.modules["openai_codex"].AsyncCodex = _FakeCodex
+    backend = CodexStatelessBackend(
+        output_dir=tmp_path,
+        timeout_s=5.0,
+        post_accept_usage_wait_s=0.5,
+    )
+    img_bytes_a = b"\x89PNG\r\n\x1a\nagentview-bytes"
+    img_bytes_w = b"\x89PNG\r\n\x1a\nwrist-bytes"
+    try:
+        res = backend.submit_turn(
+            turn=3,
+            next_cell_index=2,
+            system_prompt="SYS",
+            user_text="{}",
+            images=[
+                TurnImage(
+                    label="Current camera: agentview",
+                    png_bytes=img_bytes_a,
+                    meta={"camera": "agentview", "observation_id": "obs_003"},
+                ),
+                TurnImage(
+                    label="Current camera: wrist",
+                    png_bytes=img_bytes_w,
+                    meta={"camera": "wrist", "observation_id": "obs_003"},
+                ),
+            ],
+        )
+    finally:
+        backend.close()
+
+    assert res.status == "completed"
+    assert res.code == "x = 42"
+    assert res.requests == 1
+    assert res.input_tokens == 2500
+    assert res.cached_input_tokens == 1200
+    assert res.output_tokens == 180
+    assert res.reasoning_output_tokens == 140
+    assert interrupt_calls == ["turn_obs_1"]
+
+    # ImageInput (data URL) is preserved while PNGs are persisted under input-images/.
+    sent_images = [item for item in recorded_inputs[0] if item.get("type") == "image"]
+    assert len(sent_images) == 2
+    assert all(item["url"].startswith("data:image/png;base64,") for item in sent_images)
+    saved_a = tmp_path / "input-images" / "turn_0003_00_agentview.png"
+    saved_w = tmp_path / "input-images" / "turn_0003_01_wrist.png"
+    assert saved_a.read_bytes() == img_bytes_a
+    assert saved_w.read_bytes() == img_bytes_w
+    assert [entry["path"] for entry in res.metadata["input_images"]] == [
+        "input-images/turn_0003_00_agentview.png",
+        "input-images/turn_0003_01_wrist.png",
+    ]
+    assert res.metadata["reasoning"] == [
+        {
+            "id": "rs_1",
+            "text": "Align gripper",
+            "summary": [{"type": "summary_text", "text": "Align gripper"}],
+        }
+    ]
+    assert res.metadata["usage_observed"] is True
+    assert res.metadata["usage_detail"]["model_context_window"] == 272000
+
+
+def test_codex_backend_post_accept_usage_grace_timeout_still_interrupts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    asyncio_mod, _ = _install_fake_codex_sdk(monkeypatch, None)
+    interrupt_event_holder: list[Any] = []
+
+    class _NoUsageTurn:
+        id = "turn_no_usage"
+
+        def __init__(self) -> None:
+            self._interrupted = asyncio_mod.Event()
+            interrupt_event_holder.append(self._interrupted)
+
+        async def interrupt(self) -> None:
+            self._interrupted.set()
+
+        async def stream(self):
+            backend._submission.submit("python", {"code": "y = 1"})
+            yield {
+                "method": "item/completed",
+                "payload": {
+                    "item": {
+                        "type": "mcpToolCall",
+                        "server": "rpent",
+                        "tool": "python",
+                        "id": "call_no_usage",
+                        "status": "completed",
+                        "arguments": {"code": "y = 1"},
+                    }
+                },
+            }
+            # Wait until grace timer expires and triggers interrupt(), then finish cleanly.
+            await self._interrupted.wait()
+            yield {
+                "method": "turn/completed",
+                "payload": {"turn": {"status": "interrupted"}},
+            }
+
+    class _FakeThread:
+        id = "th_no_usage"
+
+        async def turn(self, inputs, **kwargs):
+            return _NoUsageTurn()
+
+    class _FakeCodex:
+        def __init__(self, cfg) -> None:
+            pass
+
+        async def thread_start(self, **kwargs):
+            return _FakeThread()
+
+        async def close(self) -> None:
+            pass
+
+    sys.modules["openai_codex"].AsyncCodex = _FakeCodex
+    backend = CodexStatelessBackend(
+        output_dir=tmp_path,
+        timeout_s=5.0,
+        post_accept_usage_wait_s=0.05,
+    )
+    try:
+        res = backend.submit_turn(
+            turn=1, next_cell_index=1, system_prompt="SYS", user_text="{}", images=[]
+        )
+    finally:
+        backend.close()
+
+    assert res.status == "completed"
+    assert res.code == "y = 1"
+    assert interrupt_event_holder[0].is_set() is True
+    assert res.metadata["usage_observed"] is False

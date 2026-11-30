@@ -339,8 +339,9 @@ def build_planner(
     max_input_tokens: int = 300_000,
     stateless_tool_choice: str | None = None,
     turn_retries: int = 3,
-    capacity_fast_retries: int = 5,
+    capacity_fast_retries: int | None = None,
     turn_retry_backoff_s: float = 30.0,
+    turn_retry_max_backoff_s: float | None = None,
     wall_timeout_s: float | None = None,
     codex_stream_max_retries: int | None = 0,
     model_overrides: Any = None,
@@ -432,6 +433,7 @@ def build_planner(
             turn_retries=turn_retries,
             capacity_fast_retries=capacity_fast_retries,
             turn_retry_backoff_s=turn_retry_backoff_s,
+            turn_retry_max_backoff_s=turn_retry_max_backoff_s,
             dashboard_events=dashboard_events,
             no_images=no_images,
         )

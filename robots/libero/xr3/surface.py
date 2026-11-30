@@ -345,11 +345,18 @@ class Xr3LiberoToolkit(Toolkit):
     def solved(self) -> bool:
         return self._solved or self._check_native_success()
 
-    def _snapshot_state(self) -> dict[str, Any]:
+    def _snapshot_state(self, *, check_native_success: bool = True) -> dict[str, Any]:
         with self._state_lock:
             obs = self._observations.get()
             refs = self._refs.capture(obs)
-            task_success = self._check_native_success()
+            task_success = (
+                self._check_native_success()
+                if (
+                    check_native_success
+                    and self._stop_reason != "execution_state_unknown"
+                )
+                else self._solved
+            )
             env_terminal = self._environment_terminal()
             return {
                 "schema": STATE_SCHEMA,
@@ -381,7 +388,24 @@ class Xr3LiberoToolkit(Toolkit):
             "stop_reason": stop_reason,
         }
 
-    def _post_motion_terminal(self) -> dict[str, Any] | None:
+    def _post_motion_terminal(
+        self, result: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        if result is not None and result.get("status") == "infrastructure_error":
+            return self._terminal_fields(
+                stop_reason="execution_state_unknown",
+                status="failure",
+                summary=str(
+                    result.get("error")
+                    or "Unknown physical state after infrastructure error."
+                ),
+            )
+        if self._stop_reason == "execution_state_unknown":
+            return self._terminal_fields(
+                stop_reason="execution_state_unknown",
+                status="failure",
+                summary="Previous infrastructure error left physical state unknown.",
+            )
         if self._check_native_success():
             return self._terminal_fields(
                 stop_reason="native_task_success",
@@ -395,6 +419,36 @@ class Xr3LiberoToolkit(Toolkit):
                 summary="Environment reached terminal state without native task success.",
             )
         return None
+
+    def _infrastructure_error_result(
+        self,
+        *,
+        error: str,
+        observation_id: str,
+        started: float,
+        motion_attempted: bool = False,
+    ) -> ToolResult:
+        """Fail-closed structured receipt matching XR3 ``execution_state_unknown``."""
+        self._actions_executed += 1
+        result: dict[str, Any] = {
+            "status": "infrastructure_error",
+            "error": error,
+            "motion_attempted": motion_attempted,
+            "observation_id": observation_id,
+            "elapsed_s": time.perf_counter() - started,
+        }
+        terminal = self._terminal_fields(
+            stop_reason="execution_state_unknown",
+            status="failure",
+            summary=error,
+        )
+        return ToolResult(
+            data={
+                "result": result,
+                "state": self._snapshot_state(check_native_success=False),
+                **terminal,
+            }
+        )
 
     def _record_boundary_step(
         self,
@@ -427,20 +481,37 @@ class Xr3LiberoToolkit(Toolkit):
     def _check_already_terminal_before_motion(
         self, started: float
     ) -> ToolResult | None:
-        terminal = self._post_motion_terminal()
+        obs = self._observations.get()
+        try:
+            terminal = self._post_motion_terminal()
+        except ToolCancelled:
+            raise
+        except Exception as exc:
+            return self._infrastructure_error_result(
+                error=f"{type(exc).__name__}: {exc}",
+                observation_id=obs.observation_id,
+                started=started,
+                motion_attempted=False,
+            )
         if terminal is None:
             return None
-        obs = self._observations.get()
+        is_unknown = terminal.get("stop_reason") == "execution_state_unknown"
         return ToolResult(
             data={
                 "result": {
-                    "status": "execution_failed",
-                    "error": "episode terminal; no control executed",
+                    "status": "infrastructure_error"
+                    if is_unknown
+                    else "execution_failed",
+                    "error": (
+                        "previous infrastructure error left physical state unknown; no control executed"
+                        if is_unknown
+                        else "episode terminal; no control executed"
+                    ),
                     "motion_attempted": False,
                     "observation_id": obs.observation_id,
                     "elapsed_s": time.perf_counter() - started,
                 },
-                "state": self._snapshot_state(),
+                "state": self._snapshot_state(check_native_success=not is_unknown),
                 **terminal,
             }
         )
@@ -595,12 +666,24 @@ class Xr3LiberoToolkit(Toolkit):
         # Resolve target XYZ.
         target_xyz: list[float]
         if target is not None:
-            if isinstance(target, PixelTarget):
-                point = self._grounding.ground_pixel(
-                    target.pixel_xy, target.camera, target.observation_id
+            try:
+                if isinstance(target, PixelTarget):
+                    point = self._grounding.ground_pixel(
+                        target.pixel_xy, target.camera, target.observation_id
+                    )
+                else:
+                    point = self._grounding.ground(target.query, target.camera)
+            except ToolCancelled:
+                raise
+            except (ValueError, TypeError) as exc:
+                return self._argument_error_result(str(exc))
+            except Exception as exc:
+                return self._infrastructure_error_result(
+                    error=f"{type(exc).__name__}: {exc}",
+                    observation_id=before.observation_id,
+                    started=started,
+                    motion_attempted=False,
                 )
-            else:
-                point = self._grounding.ground(target.query, target.camera)
             if not point["found"]:
                 self._actions_executed += 1
                 result = {
@@ -690,6 +773,11 @@ class Xr3LiberoToolkit(Toolkit):
             raise
         except (ValueError, TypeError) as exc:
             result.update(status="execution_failed", error=str(exc))
+        except Exception as exc:
+            result.update(
+                status="infrastructure_error",
+                error=f"{type(exc).__name__}: {exc}",
+            )
         finally:
             self._finalize_motion_capture(
                 result,
@@ -709,11 +797,12 @@ class Xr3LiberoToolkit(Toolkit):
             result_payload=result,
             elapsed_s=result["elapsed_s"],
         )
+        is_infra = result.get("status") == "infrastructure_error"
         payload: dict[str, Any] = {
             "result": result,
-            "state": self._snapshot_state(),
+            "state": self._snapshot_state(check_native_success=not is_infra),
         }
-        if terminal := self._post_motion_terminal():
+        if terminal := self._post_motion_terminal(result):
             payload.update(terminal)
         return ToolResult(data=payload)
 
@@ -978,6 +1067,11 @@ class Xr3LiberoToolkit(Toolkit):
             raise
         except (ValueError, TypeError) as exc:
             result.update(status="execution_failed", error=str(exc))
+        except Exception as exc:
+            result.update(
+                status="infrastructure_error",
+                error=f"{type(exc).__name__}: {exc}",
+            )
         finally:
             self._finalize_motion_capture(
                 result,
@@ -992,11 +1086,12 @@ class Xr3LiberoToolkit(Toolkit):
             result_payload=result,
             elapsed_s=result["elapsed_s"],
         )
+        is_infra = result.get("status") == "infrastructure_error"
         payload: dict[str, Any] = {
             "result": result,
-            "state": self._snapshot_state(),
+            "state": self._snapshot_state(check_native_success=not is_infra),
         }
-        if terminal := self._post_motion_terminal():
+        if terminal := self._post_motion_terminal(result):
             payload.update(terminal)
         return ToolResult(data=payload)
 
@@ -1064,6 +1159,11 @@ class Xr3LiberoToolkit(Toolkit):
             raise
         except (ValueError, TypeError) as exc:
             result.update(status="execution_failed", error=str(exc))
+        except Exception as exc:
+            result.update(
+                status="infrastructure_error",
+                error=f"{type(exc).__name__}: {exc}",
+            )
         finally:
             self._finalize_motion_capture(
                 result,
@@ -1083,11 +1183,12 @@ class Xr3LiberoToolkit(Toolkit):
             result_payload=result,
             elapsed_s=result["elapsed_s"],
         )
+        is_infra = result.get("status") == "infrastructure_error"
         payload: dict[str, Any] = {
             "result": result,
-            "state": self._snapshot_state(),
+            "state": self._snapshot_state(check_native_success=not is_infra),
         }
-        if terminal := self._post_motion_terminal():
+        if terminal := self._post_motion_terminal(result):
             payload.update(terminal)
         return ToolResult(data=payload)
 
@@ -1134,6 +1235,11 @@ class Xr3LiberoToolkit(Toolkit):
             raise
         except (ValueError, TypeError) as exc:
             result.update(status="execution_failed", error=str(exc))
+        except Exception as exc:
+            result.update(
+                status="infrastructure_error",
+                error=f"{type(exc).__name__}: {exc}",
+            )
         finally:
             self._finalize_motion_capture(
                 result,
@@ -1148,11 +1254,12 @@ class Xr3LiberoToolkit(Toolkit):
             result_payload=result,
             elapsed_s=result["elapsed_s"],
         )
+        is_infra = result.get("status") == "infrastructure_error"
         payload: dict[str, Any] = {
             "result": result,
-            "state": self._snapshot_state(),
+            "state": self._snapshot_state(check_native_success=not is_infra),
         }
-        if terminal := self._post_motion_terminal():
+        if terminal := self._post_motion_terminal(result):
             payload.update(terminal)
         return ToolResult(data=payload)
 
@@ -1175,6 +1282,14 @@ class Xr3LiberoToolkit(Toolkit):
         del explanation
         started = time.perf_counter()
         with self._state_lock:
+            if self._stop_reason == "execution_state_unknown":
+                obs = self._observations.get()
+                return self._infrastructure_error_result(
+                    error="previous infrastructure error left physical state unknown; no grounding executed",
+                    observation_id=obs.observation_id,
+                    started=started,
+                    motion_attempted=False,
+                )
             self._acts_since_observe = True
             raw = self._grounding.ground_pixel(pixel_xy, camera, observation_id)
             raw["status"] = "completed" if raw["found"] else "localization_failed"
@@ -1201,8 +1316,28 @@ class Xr3LiberoToolkit(Toolkit):
         del explanation
         started = time.perf_counter()
         with self._state_lock:
+            obs = self._observations.get()
+            if self._stop_reason == "execution_state_unknown":
+                return self._infrastructure_error_result(
+                    error="previous infrastructure error left physical state unknown; no grounding executed",
+                    observation_id=obs.observation_id,
+                    started=started,
+                    motion_attempted=False,
+                )
             self._acts_since_observe = True
-            raw = self._grounding.ground(query, camera)
+            try:
+                raw = self._grounding.ground(query, camera)
+            except ToolCancelled:
+                raise
+            except (ValueError, TypeError) as exc:
+                return self._argument_error_result(str(exc))
+            except Exception as exc:
+                return self._infrastructure_error_result(
+                    error=f"{type(exc).__name__}: {exc}",
+                    observation_id=obs.observation_id,
+                    started=started,
+                    motion_attempted=False,
+                )
             raw["status"] = "completed" if raw["found"] else "localization_failed"
             raw["motion_attempted"] = False
             raw["elapsed_s"] = time.perf_counter() - started
@@ -1229,6 +1364,13 @@ class Xr3LiberoToolkit(Toolkit):
         with self._state_lock:
             self._acts_since_observe = True
             obs = self._observations.get()
+            if self._stop_reason == "execution_state_unknown":
+                return self._infrastructure_error_result(
+                    error="previous infrastructure error left physical state unknown; cannot confirm finish",
+                    observation_id=obs.observation_id,
+                    started=started,
+                    motion_attempted=False,
+                )
             native_success = self._check_native_success()
             accepted = status != "success" or native_success
             result: dict[str, Any] = {

@@ -991,7 +991,8 @@ def test_mid_motion_tool_cancelled_tracks_steps_and_handles_capture_failure(tmp_
     assert out_close["res"].data["code"] == "tool_cancelled"
     assert len(env_close.render_calls) == renders_before_move
 
-    # Case D: Non-cancelled capture failure returns structured infrastructure_error.
+    # Case D: Non-cancelled capture failure returns structured infrastructure_error
+    # and fails closed with _finish=True / stop_reason="execution_state_unknown".
     class PostRenderErrorEnv(FakeLiberoEnv):
         def __init__(self, **kw: Any) -> None:
             super().__init__(**kw)
@@ -1010,6 +1011,166 @@ def test_mid_motion_tool_cancelled_tracks_steps_and_handles_capture_failure(tmp_
     assert not infra_res.is_error
     assert infra_res.data["result"]["status"] == "infrastructure_error"
     assert "transient renderer error" in infra_res.data["result"]["error"]
+    assert infra_res.data["_finish"] is True
+    assert infra_res.data["stop_reason"] == "execution_state_unknown"
+    assert infra_res.data["status"] == "failure"
+
+    # Subsequent calls are blocked once physical state is unknown.
+    env_infra.fail_next = False
+    blocked_after = tk_infra.execute_tool("move_delta", {"dxyz": [0.01, 0.0, 0.0]})
+    assert blocked_after.data["result"]["status"] == "infrastructure_error"
+    assert blocked_after.data["result"]["motion_attempted"] is False
+    assert blocked_after.data["_finish"] is True
+    assert blocked_after.data["stop_reason"] == "execution_state_unknown"
+
+
+def test_infrastructure_error_fail_closed_for_motion_and_molmo_rpc(tmp_path):
+    """P0-5: post-motion capture failure, motion RPC error, and Molmo RPC error all fail-close."""
+
+    # 1a. Mid-motion RPC error + broken render & check_success still returns structured fail-closed receipt.
+    class BrokenMotionEnv(FakeLiberoEnv):
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            self.fail_on_step = False
+            self.dead = False
+
+        def step(self, action: np.ndarray):
+            if self.fail_on_step:
+                self.dead = True
+                raise ConnectionError("env_server disconnected mid-motion")
+            return super().step(action)
+
+        def render_camera(self, *args: Any, **kwargs: Any):
+            if self.dead:
+                raise ConnectionError("env_server disconnected on render")
+            return super().render_camera(*args, **kwargs)
+
+        def check_success(self) -> bool:
+            if self.dead:
+                raise ConnectionError("env_server disconnected on check_success")
+            return super().check_success()
+
+    tk_m, env_m = _make_toolkit(
+        tmp_path / "motion_rpc", env=BrokenMotionEnv(image_size=16), image_size=16
+    )
+    env_m.fail_on_step = True
+    m_res = tk_m.execute_tool("move_pose", {"xyz": [0.05, 0.0, 0.40]})
+    assert not m_res.is_error
+    assert m_res.data["result"]["status"] == "infrastructure_error"
+    assert m_res.data["result"]["motion_attempted"] is True
+    assert "ConnectionError" in m_res.data["result"]["execution_error"]
+    assert "post-motion observation capture failed" in m_res.data["result"]["error"]
+    assert m_res.data["_finish"] is True
+    assert m_res.data["stop_reason"] == "execution_state_unknown"
+
+    # 1b. Pre-motion check_success RPC error fails closed cleanly with motion_attempted=False.
+    tk_pre, env_pre = _make_toolkit(
+        tmp_path / "pre_motion_rpc", env=BrokenMotionEnv(image_size=16), image_size=16
+    )
+    env_pre.dead = True
+    pre_res = tk_pre.execute_tool("move_pose", {"xyz": [0.05, 0.0, 0.40]})
+    assert not pre_res.is_error
+    assert pre_res.data["result"]["status"] == "infrastructure_error"
+    assert pre_res.data["result"]["motion_attempted"] is False
+    assert "ConnectionError" in pre_res.data["result"]["error"]
+    assert pre_res.data["_finish"] is True
+    assert pre_res.data["stop_reason"] == "execution_state_unknown"
+
+    # 2. Molmo RPC exception in ground() and move_pose(target=...) fails closed cleanly.
+    class BrokenMolmo:
+        def ground_surface(self, image: Any, query: str) -> MolmoResult:
+            del image, query
+            raise ConnectionError("molmo server unreachable")
+
+    tk_g, _ = _make_toolkit(
+        tmp_path / "molmo_ground",
+        pointing_mode="molmo",
+        molmo_client=BrokenMolmo(),
+        image_size=16,
+    )
+    g_res = tk_g.execute_tool("ground", {"query": "red mug", "camera": "agentview"})
+    assert not g_res.is_error
+    assert g_res.data["result"]["status"] == "infrastructure_error"
+    assert g_res.data["result"]["motion_attempted"] is False
+    assert "ConnectionError: molmo server unreachable" in g_res.data["result"]["error"]
+    assert g_res.data["_finish"] is True
+    assert g_res.data["stop_reason"] == "execution_state_unknown"
+
+    tk_mp, env_mp = _make_toolkit(
+        tmp_path / "molmo_move_pose",
+        pointing_mode="molmo",
+        molmo_client=BrokenMolmo(),
+        image_size=16,
+    )
+    mp_res = tk_mp.execute_tool(
+        "move_pose",
+        {"target": {"query": "red mug", "camera": "agentview", "offset_xyz": [0, 0, 0.05]}},
+    )
+    assert not mp_res.is_error
+    assert mp_res.data["result"]["status"] == "infrastructure_error"
+    assert mp_res.data["result"]["motion_attempted"] is False
+    assert "ConnectionError: molmo server unreachable" in mp_res.data["result"]["error"]
+    assert mp_res.data["_finish"] is True
+    assert mp_res.data["stop_reason"] == "execution_state_unknown"
+    assert env_mp.actions == []
+
+    # 3. Direct sequential calls after execution_state_unknown never touch the env across all 5 primitives.
+    class FailAfterFirstStepEnv(FakeLiberoEnv):
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            self.fail_render = False
+            self.fail_check_success = False
+
+        def render_camera(self, *args: Any, **kwargs: Any):
+            if self.fail_render:
+                self.fail_check_success = True
+                raise RuntimeError("renderer crashed after grip")
+            return super().render_camera(*args, **kwargs)
+
+        def check_success(self) -> bool:
+            if self.fail_check_success:
+                raise ConnectionError("env_server dead on check_success")
+            return super().check_success()
+
+    tk_seq, env_seq = _make_toolkit(
+        tmp_path / "seq_abort", env=FailAfterFirstStepEnv(image_size=16), image_size=16
+    )
+    env_seq.fail_render = True
+    first_res = tk_seq.execute_tool("set_gripper", {"gripper": 1, "steps": 1})
+    assert first_res.data["result"]["status"] == "infrastructure_error"
+    assert first_res.data["_finish"] is True
+    assert first_res.data["stop_reason"] == "execution_state_unknown"
+    assert first_res.data["status"] == "failure"
+    assert len(env_seq.actions) == 1
+
+    # Every subsequent primitive call fails closed with zero additional env steps.
+    for tool_name, tool_args in (
+        ("move_delta", {"dxyz": [0.05, 0.0, 0.0]}),
+        ("move_pose", {"xyz": [0.05, 0.0, 0.40]}),
+        ("set_gripper", {"gripper": -1, "steps": 2}),
+        (
+            "ground",
+            {
+                "camera": "agentview",
+                "pixel_xy": [8, 8],
+                "observation_id": first_res.data["state"]["observation_id"],
+            },
+        ),
+        ("finish", {"status": "stuck", "summary": "done"}),
+    ):
+        followup = tk_seq.execute_tool(tool_name, tool_args)
+        assert not followup.is_error, f"{tool_name} raised error instead of fail-close"
+        assert followup.data["result"]["status"] == "infrastructure_error"
+        assert followup.data["result"]["motion_attempted"] is False
+        assert followup.data["_finish"] is True
+        assert followup.data["stop_reason"] == "execution_state_unknown"
+        assert followup.data["status"] == "failure"
+    assert len(env_seq.actions) == 1
+
+    # Read-only cached state inspection still succeeds without hitting dead env.check_success().
+    ds = tk_seq.execute_tool("data_state", {})
+    assert not ds.is_error
+    assert ds.data["observation_id"] == first_res.data["state"]["observation_id"]
 
 
 def test_max_steps_upper_bound_rejected_upfront_without_rendering(tmp_path):

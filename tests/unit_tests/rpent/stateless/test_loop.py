@@ -1471,3 +1471,77 @@ def test_stateless_loop_unbounded_capacity_retries_and_exponential_backoff(
     )
     assert report_t["stop_detail"] == "transient_retries_exhausted"
     assert report_t["timeout_or_other_retries"] == 3
+
+
+def test_stateless_loop_writes_input_image_paths_reasoning_and_usage_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _FakeRobotToolkit(tmp_path / "robot_obs")
+    policy = CodePolicyTools(
+        robot,
+        output_dir=tmp_path / "p_obs",
+        exclude_tools=("observe",),
+        finish_any_tool=True,
+    )
+
+    def run_cell(code: str, cell_num: int) -> dict[str, Any]:
+        policy._dispatch("move_pose", {"xyz": [0.1, 0.2, 0.3], "succeed": True})
+        return {}
+
+    _bind_inprocess_executor(policy, monkeypatch, run_cell)
+    backend = _FakeBackend(
+        [
+            BackendTurnResult(
+                code="robo.move_pose(xyz=[0.1, 0.2, 0.3], succeed=True)",
+                accepted_cell={"accepted": True, "cell_id": "cell_000001"},
+                tool_call_id="tc_obs",
+                input_tokens=1500,
+                cached_input_tokens=800,
+                output_tokens=90,
+                reasoning_output_tokens=70,
+                requests=1,
+                metadata={
+                    "thread_id": "th_obs",
+                    "turn_id": "turn_obs",
+                    "usage_observed": True,
+                    "usage_detail": {"total": {"input_tokens": 1500}},
+                    "reasoning": [{"id": "rs_1", "text": "Plan grasp approach"}],
+                    "input_images": [
+                        {
+                            "label": "Current camera: front",
+                            "camera": "front",
+                            "path": "input-images/turn_0001_00_front.png",
+                        },
+                        {
+                            "label": "Current camera: hand",
+                            "camera": "hand",
+                            "path": "input-images/turn_0001_01_hand.png",
+                        },
+                    ],
+                },
+            )
+        ]
+    )
+    try:
+        res = StatelessCodeLoop(
+            backend=backend,
+            output_dir=tmp_path / "p_obs",
+            max_cells=5,
+        ).solve(system_prompt="SYS", user_message="task", toolkit=policy, max_turns=5)
+    finally:
+        policy.close()
+
+    assert res.stop_reason == "native_task_success"
+    turn1 = json.loads(
+        (tmp_path / "p_obs" / "stateless" / "turn_0001.json").read_text()
+    )
+    assert [img["path"] for img in turn1["images"]] == [
+        "input-images/turn_0001_00_front.png",
+        "input-images/turn_0001_01_hand.png",
+    ]
+    assert turn1["reasoning"] == [{"id": "rs_1", "text": "Plan grasp approach"}]
+    assert turn1["thread_id"] == "th_obs"
+    assert turn1["turn_id"] == "turn_obs"
+    assert turn1["usage"]["usage_observed"] is True
+    assert turn1["usage"]["detail"] == {"total": {"input_tokens": 1500}}

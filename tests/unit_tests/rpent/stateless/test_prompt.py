@@ -25,6 +25,9 @@ def test_stateless_system_prompt_sections_and_explanation_toggle():
     assert "No derived image output is supported." in rendered
     assert "budget.task_cells_remaining" in rendered
     assert "can exceed `max_act_calls` without exhausting the task" in rendered
+    assert (
+        "finger/contact\nfeedback" in rendered or "finger/contact feedback" in rendered
+    )
     assert "act_range=[start,end]" in rendered
     assert "Action explanation" not in rendered
 
@@ -57,6 +60,10 @@ def test_stateless_api_reference_renders_robo_and_data_tools():
     assert "### data.state()" in ref
     assert "### data.read(ref)" in ref
     assert "does not consume the per-cell action-call budget" in ref
+    assert "### returns" in ref
+    assert "completed is not proof of possession or task success" in ref
+    assert "A surface point is not a grasp pose." in ref
+    assert "Never replay an interrupted cell." in ref
 
 
 def test_adapt_stateless_system_prompt_for_codex_and_qwen():

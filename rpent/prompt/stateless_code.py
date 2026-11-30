@@ -78,10 +78,10 @@ Do not voluntarily give up while task budget remains. Continue with another cell
 until native task success is true or the host explicitly reports an exhausted
 budget or terminal state. Ordinary execution failures, localization failures,
 failed grasps, or several unsuccessful attempts are feedback for recovery, not
-reasons to call `finish(status="stuck")`. Inspect achieved pose, feedback, and
-current images; adapt viewpoint, approach, orientation, waypoint, or strategy
-instead of blindly repeating a failed motion. Do not claim success without the
-native verdict.
+reasons to call `finish(status="stuck")`. Inspect achieved pose, finger/contact
+feedback, and current images; change viewpoint, approach, orientation, waypoint,
+or grasp strategy instead of blindly repeating a failed motion. Do not claim
+success without the native verdict.
 
 `budget.task_cells_remaining` is the authoritative remaining cell count for this
 task. `max_cells` is the TOTAL TASK cell budget. `max_act_calls` and `timeout_s`
@@ -146,6 +146,33 @@ def system_prompt(
     return sections
 
 
+STATELESS_RETURN_CONTRACT: dict[str, str] = {
+    "result": (
+        "Original V3 ACT dictionary. status is completed, argument_error, "
+        "localization_failed, execution_failed, infrastructure_error or "
+        "task_not_complete; inspect actual fields."
+    ),
+    "state": (
+        "Post-ACT snapshot: robot, semantic_map, measurements, observation_id, "
+        "observation_refs, task_success, environment_terminal."
+    ),
+    "motion": (
+        "result.execution.final_dist_m is meters, orientation_error_rad is "
+        "radians when present. completed is not proof of possession or task "
+        "success. Failure may include partial motion."
+    ),
+    "ground": (
+        "result.found, world_xyz (world meters), pixel_xy, camera, "
+        "observation_id; missing/invalid depth is not a zero position. "
+        "A surface point is not a grasp pose."
+    ),
+    "terminal": (
+        "_finish ends the cell and task; stop_reason explains why. Unknown "
+        "physical state blocks further ACTs. Never replay an interrupted cell."
+    ),
+}
+
+
 def stateless_code_api_reference(
     robot_tools: Iterable[Tool],
     data_tools: Iterable[Tool] = (),
@@ -178,6 +205,9 @@ def stateless_code_api_reference(
                 _resolve_template(declaration.input_schema), ensure_ascii=False
             )
         )
+    entries.append(
+        "### returns\n" + json.dumps(STATELESS_RETURN_CONTRACT, ensure_ascii=False)
+    )
     return "\n\n".join(entries)
 
 

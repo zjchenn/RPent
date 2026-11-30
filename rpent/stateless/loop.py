@@ -109,11 +109,13 @@ def _classify_cell_stop_reason(
     if finish_result is not None:
         return str(finish_result.get("stop_reason") or "finish_requested")
     if cell_result.get("timed_out"):
-        return "timeout"
+        return "python_timeout"
     if cell_result.get("interrupted"):
-        return "interrupted"
+        return "worker_interrupted"
+    if cell_result.get("act_call_limit_reached"):
+        return "act_call_limit"
     if cell_result.get("exception") is not None:
-        return "exception"
+        return "python_exception"
     return "cell_complete"
 
 

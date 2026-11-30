@@ -115,6 +115,7 @@ class CodePolicyTools(Toolkit):
         self._stop: Literal["internal", "external"] | None = None
         self._cancel_error: Exception | None = None
         self._calls = 0
+        self._act_call_limit_reached = False
         self._images: list[bytes] = []
         self._last_result: dict[str, Any] | None = None
         self._finish_result: dict[str, Any] | None = None
@@ -233,6 +234,7 @@ class CodePolicyTools(Toolkit):
         """
         self._python_run_seq += 1
         self._calls = 0
+        self._act_call_limit_reached = False
         self._images = []
         self._last_result = None
         self._cell_calls = []
@@ -241,6 +243,7 @@ class CodePolicyTools(Toolkit):
         result = self._session.execute(code, timeout_s=self._timeout_s)
         result.update(
             primitive_call_count=self._calls,
+            act_call_limit_reached=self._act_call_limit_reached,
             last_tool_result=self._last_result,
             finished=self._finish_result is not None,
         )
@@ -283,6 +286,7 @@ class CodePolicyTools(Toolkit):
         if not self._declarations[name].readonly:
             self._images = []
         if self._calls >= self._max_calls:
+            self._act_call_limit_reached = True
             raise RuntimeError("Primitive call budget exhausted for this cell")
         self._calls += 1
         started = time.perf_counter()

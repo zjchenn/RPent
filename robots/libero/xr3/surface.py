@@ -1220,7 +1220,7 @@ class Xr3LiberoToolkit(Toolkit):
         """Request task completion. ``status='success'`` requires native task_success=true; otherwise returns ``task_not_complete`` and continues.
 
         Args:
-            status: 'success' when native task success is confirmed, or 'stuck' if task cannot proceed.
+            status: success requires native task success; stuck is reserved for explicitly exhausted task budget or host terminal state. Continue trying while task budget remains.
             summary: Concise final summary.
             explanation: Optional brief English action intent (logged only).
         """
@@ -1261,24 +1261,21 @@ class Xr3LiberoToolkit(Toolkit):
 
     @tool(readonly=True)
     def data_state(self) -> ToolResult:
-        """Return an independent snapshot of the current cached XR3 state without stepping or rendering.
+        """Independent current-state dict, same shape as ACT state. Read-only; no capture, simulation step or map refresh. Raises RuntimeError if the observation cache is unavailable.
 
-        Returns ``observation_id``, ``robot`` (``eef_position_world_m`` float[3]
-        in world meters, ``eef_quaternion_xyzw`` float[4], ``gripper_qpos_m``
-        finger joint positions in meters, ``control_steps``, and ``contact``),
-        ``measurements``, ``observation_refs``, ``actions_executed``,
-        ``task_success``, and ``environment_terminal``.
-        ``robot.contact`` is a dict with ``available`` bool. When available,
-        ``contacts.left`` and ``contacts.right`` are lists of
-        ``{token: str, world_contact_xyz: float[3] in world meters, normal_force_n: float}``.
-        Tokens are not semantic-map IDs. These LIBERO simulator pad readings do
-        not prove stable possession; unavailable does not mean no contact.
+        observation_id: str: current cached capture ID; historical nested evidence retains its own source ID.
+        robot: dict: eef_position_world_m float[3] in world meters; eef_quaternion_xyzw float[4]; gripper_qpos_m finger joint positions in meters, not opening width; control_steps int or None.
+        robot.contact: dict: available bool. When available, contacts.left/right are lists of {token: str, world_contact_xyz: float[3] in world meters, normal_force_n: float}. Tokens are not semantic-map IDs. These LIBERO simulator pad readings do not prove stable possession; unavailable does not mean no contact.
+        semantic_map: None if disabled, otherwise dict with status current/historical/unavailable, observation_id, objects and relations. Optional error is diagnostic text. Object fields: id/category str, status observed/historical, observation_id str, center_world_m float[3], bounds_world_m float[2][3], identity_verified/label_verified bool, views dict. Centers and bounds estimate visible surfaces; IDs/labels are not verified. Relations near/above are estimates, not containment or success.
+        measurements: list[dict]: accumulated successful grounding measurements; may be historical. Each has found bool, world_xyz float[3], pixel_xy int[2], camera/episode_id/observation_id str, frame world and units meter. Failed localization is in the ACT result, not this list. Filter by source ID when current evidence is required.
+        observation_refs: list[dict]: ref str, episode_id/observation_id/camera/kind str, shape list[int], dtype str, units str or None. kind is rgb/depth/intrinsics/world_from_camera. Depth is meters; intrinsics use pixels; world_from_camera maps camera to world with dimensionless rotation and translation in meters.
+        progress_fields: Top-level keys (not a nested progress object): actions_executed int, task_success bool (native environment verdict), environment_terminal bool, available_primitives list[str], pointing_mode str. Task text and native action history are also retained, not parsed as control evidence.
         """
         return ToolResult(data=self._snapshot_state())
 
     @tool(readonly=True)
     def data_read(self, ref: str | dict[str, Any]) -> ToolResult:
-        """Read an authorized observation array (rgb, depth, intrinsics, world_from_camera) by ref.
+        """Return a NumPy copy of an advertised observation array. References are cell-local; loaded arrays can persist as historical evidence. Mutating a returned array or state dictionary cannot change host state.
 
         Args:
             ref: Observation reference token string or an entry dict from state['observation_refs'].

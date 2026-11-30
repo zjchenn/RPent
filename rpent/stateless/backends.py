@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -168,6 +169,81 @@ def _codex_disabled_host_skills_override(cwd: str) -> str | None:
     if not entries:
         return None
     return f"skills.config=[{', '.join(entries)}]"
+
+
+def pin_model_catalog(
+    output_dir: Path,
+    model: str,
+    *,
+    source: str | Path | None = None,
+    codex_bin: str | None = None,
+) -> tuple[Path | None, dict[str, Any]]:
+    """Snapshot credential-free local Codex model metadata for fixed-model runs.
+
+    Mirrors XR3's ``pin_model_catalog`` so Codex does not block on remote model
+    catalog discovery during thread startup when ``$CODEX_HOME/models_cache.json``
+    already contains the selected model.
+    """
+    explicit_source = source is not None
+    resolved_source: Path | None
+    if source is not None:
+        resolved_source = Path(source)
+    else:
+        homes = [Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))]
+        if codex_bin:
+            homes.append(Path(codex_bin).parent.parent)
+        resolved_source = next(
+            (
+                home / "models_cache.json"
+                for home in homes
+                if (home / "models_cache.json").is_file()
+            ),
+            None,
+        )
+    if resolved_source is None or not resolved_source.is_file():
+        return None, {
+            "status": "unavailable",
+            "scope": "no local catalog; normal runtime discovery remains enabled",
+        }
+    try:
+        data = json.loads(resolved_source.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        if explicit_source:
+            raise ValueError(
+                f"failed to read model catalog {resolved_source}: {exc}"
+            ) from exc
+        return None, {
+            "status": "skipped",
+            "source": str(resolved_source),
+            "model": model,
+            "reason": f"unreadable local catalog: {exc}",
+        }
+    models = data.get("models") if isinstance(data, dict) else None
+    has_model = isinstance(models, list) and any(
+        isinstance(row, dict) and row.get("slug") == model for row in models
+    )
+    if not has_model:
+        if explicit_source:
+            raise ValueError("model catalog does not contain the selected model")
+        return None, {
+            "status": "skipped",
+            "source": str(resolved_source),
+            "model": model,
+            "reason": "selected model not present in local catalog",
+        }
+    # Copy only public model metadata; exclude account/cache identity fields.
+    body = json.dumps({"models": models}, ensure_ascii=False, separators=(",", ":"))
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / "model-catalog.json"
+    target.write_text(body, encoding="utf-8")
+    return target, {
+        "status": "pinned",
+        "source": str(resolved_source),
+        "model": model,
+        "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        "metadata_modified": False,
+    }
 
 
 async def _audit_codex_input_surface(
@@ -555,6 +631,7 @@ class CodexStatelessBackend:
         self._mcp_server: Any = None
         self._codex: Any = None
         self._input_audit: dict[str, Any] | None = None
+        self._model_catalog_info: dict[str, Any] | None = None
         self._needs_reset = False
 
         self._turn_lock = threading.Lock()
@@ -703,10 +780,25 @@ class CodexStatelessBackend:
                 trace_root=None,
             )
             skills_override = _codex_disabled_host_skills_override(step_cwd)
+            catalog_override: tuple[str, ...] = ()
+            if self.base_url is None and self.model:
+                catalog_path, catalog_info = pin_model_catalog(
+                    self._output_dir or Path(step_cwd),
+                    self.model,
+                    codex_bin=getattr(base_cfg, "codex_bin", None),
+                )
+                self._model_catalog_info = catalog_info
+                if catalog_path is not None:
+                    catalog_override = (
+                        f"model_catalog_json={json.dumps(str(catalog_path))}",
+                    )
+            else:
+                self._model_catalog_info = None
             extra_overrides = (
                 *_CODEX_STATELESS_OVERRIDES,
                 _codex_mcp_isolation_override(self._mcp_server.url),
                 *((skills_override,) if skills_override is not None else ()),
+                *catalog_override,
                 *_codex_retry_overrides(
                     base_url=self.base_url,
                     custom_provider_id=PROVIDER_ID,

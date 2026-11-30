@@ -69,9 +69,12 @@ These options control the planner, memory, output directory, and Dashboard.
    * - ``--mcp-config``
      - ``—``
      - Path to an external MCP YAML file whose ``mcp_servers`` section is registered on the robot's toolkit for every run; supported by online planners (rejected by ``flash``). See :ref:`external-mcp-servers`.
+   * - ``--subagent``
+     - ``—``
+     - Set to ``narrator`` to register the :ref:`scene narrator <scene-narration>` for ``api``, ``claude_code``, or ``codex``. Requires an attached speech synthesis tool.
    * - ``--no-images``
      - ``false``
-     - Omit images from API planner requests. With ``--policy-mode code``, omit tool images from Python cell replies for every supported planner.
+     - Omit images from API planner requests. With ``--policy-mode code``, omit tool images from Python cell replies for every supported planner. The narrator still receives images.
    * - ``--claude-code-max-budget-usd``
      - ``—``
      - Claude Code dollar budget; defaults to ``MAX_BUDGET_USD`` or 10.

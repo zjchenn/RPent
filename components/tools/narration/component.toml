@@ -1,0 +1,8 @@
+schema = 2
+name = "tool-narration"
+probe = "components.tools.narration"
+python = ">=3.10,<3.13"
+# Speech synthesis MCP tool for optional scene narration subagents.
+planner = true
+
+dependencies = []

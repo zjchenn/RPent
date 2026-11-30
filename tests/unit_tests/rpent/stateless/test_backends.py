@@ -1744,3 +1744,74 @@ def test_audit_codex_input_surface_verifies_and_fails_closed(tmp_path: Path):
                 cwd=str(tmp_path),
             )
         )
+
+
+def test_pin_model_catalog_strips_credentials_and_wires_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from rpent.stateless.backends import pin_model_catalog
+
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    cache = codex_home / "models_cache.json"
+    cache.write_text(
+        json.dumps(
+            {
+                "account_id": "secret-acct",
+                "etag": "etag-123",
+                "models": [
+                    {"slug": "gpt-6-astra", "context_window": 400000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pinned_path, info = pin_model_catalog(
+        tmp_path / "pin_out", "gpt-6-astra", source=cache
+    )
+    assert pinned_path is not None and pinned_path.is_file()
+    assert info["status"] == "pinned"
+    assert info["metadata_modified"] is False
+    written = json.loads(pinned_path.read_text(encoding="utf-8"))
+    assert list(written.keys()) == ["models"]
+    assert "account_id" not in pinned_path.read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="does not contain the selected model"):
+        pin_model_catalog(tmp_path / "pin_err", "missing-model", source=cache)
+
+    # Auto-discovery skips unknown model cleanly instead of failing.
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    skipped_path, skipped_info = pin_model_catalog(
+        tmp_path / "pin_skip", "unknown-custom-model"
+    )
+    assert skipped_path is None
+    assert skipped_info["status"] == "skipped"
+
+    # CodexStatelessBackend wires model_catalog_json when base_url is None.
+    _install_fake_codex_sdk(monkeypatch, None)
+    seen_cfgs: list[Any] = []
+
+    class _RecordingCodex:
+        def __init__(self, cfg) -> None:
+            seen_cfgs.append(cfg)
+
+        async def thread_start(self, **kwargs):
+            raise RuntimeError("stop after config capture")
+
+        async def close(self) -> None:
+            pass
+
+    sys.modules["openai_codex"].AsyncCodex = _RecordingCodex
+    out = tmp_path / "backend_out"
+    backend = CodexStatelessBackend(model="gpt-6-astra", output_dir=out, timeout_s=5.0)
+    try:
+        backend.submit_turn(
+            turn=1, next_cell_index=1, system_prompt="SYS", user_text="{}", images=[]
+        )
+    finally:
+        backend.close()
+    ov = tuple(seen_cfgs[-1].config_overrides)
+    expected_catalog = out / "model-catalog.json"
+    assert expected_catalog.is_file()
+    assert f"model_catalog_json={json.dumps(str(expected_catalog))}" in ov

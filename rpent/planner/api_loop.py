@@ -79,6 +79,11 @@ from rpent.planner.base import (
     cancel_and_wait,
     execute_tool,
 )
+from rpent.planner.capabilities import (
+    ModelRequestOverrides,
+    build_model_settings,
+    should_omit_reasoning_effort,
+)
 from rpent.prompt.api import API_PLANNER_INSTRUCTIONS, render_environment_context
 from rpent.session import Payload
 from rpent.session.env_capture import current_tool_call
@@ -112,6 +117,7 @@ class ApiAgentLoop(Planner):
         interactive: bool = False,
         subagent_name: str | None = None,
         subagent_model: Model | None = None,
+        model_overrides: ModelRequestOverrides | None = None,
     ) -> None:
         if reasoning_effort not in REASONING_EFFORTS:
             raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
@@ -126,6 +132,7 @@ class ApiAgentLoop(Planner):
         self.no_images = no_images
         self.timeout_s = timeout_s
         self.interactive = interactive
+        self.model_overrides = model_overrides
 
     def solve(
         self,
@@ -188,6 +195,20 @@ class ApiAgentLoop(Planner):
 
             session.subagent = build_api_subagent(self.subagent_name, self, adapter)
             session.subagent.register()
+        capabilities: list[AbstractCapability[Any]] = [
+            SlidingWindowCompaction(
+                max_messages=80, max_fraction=0.8, keep_messages=40
+            ),
+        ]
+        if not should_omit_reasoning_effort(
+            self.reasoning_effort, self.model_overrides
+        ):
+            capabilities.append(
+                Thinking(
+                    False if self.reasoning_effort == "none" else self.reasoning_effort
+                )
+            )
+        capabilities.append(session)
         agent = Agent(
             capture if capture is not None else self.model,
             name="rpent_api",
@@ -199,17 +220,12 @@ class ApiAgentLoop(Planner):
             # Finish refusals consume tool budget too.
             retries={"output": max_turns},
             model_settings=_build_model_settings(
-                self.model, self.max_tokens, self.reasoning_effort
+                self.model,
+                self.max_tokens,
+                self.reasoning_effort,
+                overrides=self.model_overrides,
             ),
-            capabilities=[
-                SlidingWindowCompaction(
-                    max_messages=80, max_fraction=0.8, keep_messages=40
-                ),
-                Thinking(
-                    False if self.reasoning_effort == "none" else self.reasoning_effort
-                ),
-                session,
-            ],
+            capabilities=capabilities,
         )
         if interaction is not None:
             session.control = PlannerInteractionControl(
@@ -277,29 +293,16 @@ def _build_model_settings(
     reasoning_effort: str | None = None,
     *,
     parallel_tool_calls: bool = True,
+    overrides: ModelRequestOverrides | None = None,
 ) -> ModelSettings:
     """Configure tool requests and preserve Anthropic prompt caching."""
-    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
-    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
-    from pydantic_ai.profiles.openai import OPENAI_REASONING_EFFORT_MAP
-
-    if isinstance(model, AnthropicModel):
-        return AnthropicModelSettings(
-            max_tokens=max_tokens,
-            parallel_tool_calls=parallel_tool_calls,
-            anthropic_cache_instructions=True,
-            anthropic_cache_tool_definitions=True,
-            anthropic_cache_messages=True,
-        )
-    if isinstance(model, OpenAIChatModel) and reasoning_effort is not None:
-        return OpenAIChatModelSettings(
-            max_tokens=max_tokens,
-            parallel_tool_calls=parallel_tool_calls,
-            openai_reasoning_effort=OPENAI_REASONING_EFFORT_MAP.get(
-                reasoning_effort, reasoning_effort
-            ),
-        )
-    return ModelSettings(max_tokens=max_tokens, parallel_tool_calls=parallel_tool_calls)
+    return build_model_settings(
+        model,
+        max_tokens,
+        reasoning_effort,
+        parallel_tool_calls=parallel_tool_calls,
+        overrides=overrides,
+    )
 
 
 class _ConversationAgent(WrapperAgent):

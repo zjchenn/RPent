@@ -130,9 +130,12 @@ def make_env(
         seed=seed,
         max_episode_steps=max_episode_steps,
     )
-    return LiberoEnv(
-        cfg=cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
-    )
+    from components.sim.libero.contacts import pad_contact_worker_port
+
+    with pad_contact_worker_port(LiberoEnv):
+        return LiberoEnv(
+            cfg=cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -167,9 +170,13 @@ class LiberoEnvFacade(BaseEnvFacade):
                 "env.render_camera": self.render_camera,
                 "env.get_camera_meta": self.get_camera_meta,
                 "env.get_task_language": self.get_task_language,
+                "env.check_success": self.check_success,
+                "env.get_pad_contacts": self.get_pad_contacts,
             }
         )
-        self._readonly_methods.add("env.get_task_language")
+        self._readonly_methods.update(
+            {"env.get_task_language", "env.check_success", "env.get_pad_contacts"}
+        )
 
     # ---- shape helpers ----
 
@@ -331,6 +338,18 @@ class LiberoEnvFacade(BaseEnvFacade):
 
     def get_task_language(self) -> str | None:
         return self._env.task_descriptions[self._env_idx]
+
+    def check_success(self) -> bool:
+        """Read native LIBERO task-success predicate without stepping physics."""
+        worker = self._env.env.workers[self._env_idx]
+        return bool(np.asarray(worker.check_success()).reshape(-1)[0])
+
+    def get_pad_contacts(self) -> dict[str, Any]:
+        """Read raw Panda finger-pad contacts without stepping or mutating physics."""
+        worker = self._env.env.workers[self._env_idx]
+        if not hasattr(worker, "get_pad_contacts"):
+            return {"available": False}
+        return to_numpy_tree(worker.get_pad_contacts())
 
 
 # ---------------------------------------------------------------------------

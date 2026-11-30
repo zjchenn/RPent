@@ -1592,3 +1592,155 @@ def test_codex_backend_post_accept_usage_grace_timeout_still_interrupts(
     assert res.code == "y = 1"
     assert interrupt_event_holder[0].is_set() is True
     assert res.metadata["usage_observed"] is False
+
+
+def test_codex_backend_input_isolation_overrides_and_host_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from rpent.stateless.backends import CODEX_STATELESS_DISABLED_FEATURES
+
+    _install_fake_codex_sdk(monkeypatch, None)
+    codex_home = tmp_path / "codex_home"
+    skill_a = codex_home / "skills" / ".system" / "sys_skill" / "SKILL.md"
+    skill_a.parent.mkdir(parents=True)
+    skill_a.write_text("# system skill\n", encoding="utf-8")
+    target_skill_dir = tmp_path / "external_skill"
+    target_skill_dir.mkdir()
+    (target_skill_dir / "SKILL.md").write_text("# linked skill\n", encoding="utf-8")
+    (codex_home / "skills" / "linked_skill").symlink_to(target_skill_dir)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    seen_cfgs: list[Any] = []
+
+    class _RecordingCodex:
+        def __init__(self, cfg) -> None:
+            seen_cfgs.append(cfg)
+
+        async def thread_start(self, **kwargs):
+            raise RuntimeError("stop after config capture")
+
+        async def close(self) -> None:
+            pass
+
+    sys.modules["openai_codex"].AsyncCodex = _RecordingCodex
+    backend = CodexStatelessBackend(output_dir=tmp_path / "out", timeout_s=5.0)
+    try:
+        backend.submit_turn(
+            turn=1, next_cell_index=1, system_prompt="SYS", user_text="{}", images=[]
+        )
+    finally:
+        backend.close()
+
+    ov = tuple(seen_cfgs[-1].config_overrides)
+    assert len(CODEX_STATELESS_DISABLED_FEATURES) == 20
+    for feature in CODEX_STATELESS_DISABLED_FEATURES:
+        assert f"features.{feature}=false" in ov
+    assert "features.skip_host_skill_discovery=true" in ov
+    assert "features.code_mode_host=true" in ov
+    assert "memories.use_memories=false" in ov
+    assert "memories.generate_memories=false" in ov
+    assert "project_doc_max_bytes=0" in ov
+    assert 'developer_instructions=""' in ov
+    assert "tools.view_image=false" in ov
+    assert 'web_search="disabled"' in ov
+
+    # Full-table mcp_servers override replaces any per-server mcp_servers.* keys.
+    assert not any(item.startswith("mcp_servers.") for item in ov)
+    mcp_table = [item for item in ov if item.startswith("mcp_servers={rpent={")]
+    assert len(mcp_table) == 1
+    assert 'enabled_tools=["python"]' in mcp_table[0]
+    assert "required=true" in mcp_table[0]
+    assert 'approval_mode="approve"' in mcp_table[0]
+    assert "output_token_limit=30000" in mcp_table[0]
+
+    # Both nested .system and symlinked host skills are disabled in skills.config.
+    skills_ov = [item for item in ov if item.startswith("skills.config=[")]
+    assert len(skills_ov) == 1
+    assert str(skill_a.resolve()) in skills_ov[0]
+    assert str((target_skill_dir / "SKILL.md").resolve()) in skills_ov[0]
+    assert "enabled = false" in skills_ov[0]
+
+
+def test_audit_codex_input_surface_verifies_and_fails_closed(tmp_path: Path):
+    import asyncio
+
+    from rpent.stateless.backends import (
+        CODEX_STATELESS_DISABLED_FEATURES,
+        _audit_codex_input_surface,
+    )
+
+    def _make_fake_codex(
+        config_body: dict[str, Any], mcp_servers: list[dict[str, Any]]
+    ):
+        class _FakeSync:
+            def _request_raw(self, method: str, params: dict[str, Any]):
+                if method == "config/read":
+                    return {"config": config_body}
+                if method == "mcpServerStatus/list":
+                    return {"data": mcp_servers, "nextCursor": None}
+                raise AssertionError(f"unexpected RPC {method}")
+
+        class _FakeClient:
+            _sync = _FakeSync()
+
+            async def _call_sync(self, fn, *args, **kwargs):
+                return fn(*args, **kwargs)
+
+        class _FakeCodex:
+            _client = _FakeClient()
+
+            async def _ensure_initialized(self) -> None:
+                return None
+
+        return _FakeCodex()
+
+    good_cfg = {
+        "features": {
+            **dict.fromkeys(CODEX_STATELESS_DISABLED_FEATURES, False),
+            "skip_host_skill_discovery": True,
+            "code_mode_host": True,
+        },
+        "memories": {"use_memories": False, "generate_memories": False},
+        "web_search": "disabled",
+        "project_doc_max_bytes": 0,
+        "developer_instructions": "",
+    }
+    good_mcps = [
+        {
+            "name": "rpent",
+            "tools": {"python": {"name": "python"}},
+            "resources": [],
+            "resourceTemplates": [],
+        }
+    ]
+    report = asyncio.run(
+        _audit_codex_input_surface(
+            _make_fake_codex(good_cfg, good_mcps),
+            cwd=str(tmp_path),
+            output_dir=tmp_path,
+        )
+    )
+    assert report is not None
+    assert report["client_surface_verified"] is True
+    assert report["mcp_servers"][0]["tools"] == ["python"]
+    assert (tmp_path / "codex_input_audit.json").is_file()
+
+    # Leaked host MCP server fails closed.
+    leaked_mcps = [*good_mcps, {"name": "codex_apps", "tools": {}, "resources": []}]
+    with pytest.raises(RuntimeError, match="unexpected MCP servers"):
+        asyncio.run(
+            _audit_codex_input_surface(
+                _make_fake_codex(good_cfg, leaked_mcps),
+                cwd=str(tmp_path),
+            )
+        )
+
+    # Enabled feature fails closed.
+    bad_cfg = {**good_cfg, "features": {**good_cfg["features"], "apps": True}}
+    with pytest.raises(RuntimeError, match="features not disabled: apps"):
+        asyncio.run(
+            _audit_codex_input_surface(
+                _make_fake_codex(bad_cfg, good_mcps),
+                cwd=str(tmp_path),
+            )
+        )

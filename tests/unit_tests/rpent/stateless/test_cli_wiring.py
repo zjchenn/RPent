@@ -51,8 +51,9 @@ def test_stateless_cli_defaults_and_overrides():
     assert args.reasoning_effort == "high"
     assert args.code_explanation is False
     assert args.planner_turn_retries == 3
-    assert args.planner_capacity_retries == 5
+    assert args.planner_capacity_retries is None
     assert args.planner_turn_retry_backoff_s == 30.0
+    assert args.planner_turn_retry_max_backoff_s == 240.0
     assert args.planner_wall_timeout_s is None
     assert args.codex_stream_max_retries == 0
     validate_stateless_args(args)
@@ -85,6 +86,8 @@ def test_stateless_cli_defaults_and_overrides():
         "7",
         "--planner-turn-retry-backoff-s",
         "12.5",
+        "--planner-turn-retry-max-backoff-s",
+        "180",
         "--planner-wall-timeout-s",
         "3500",
         "--model-settings",
@@ -106,6 +109,7 @@ def test_stateless_cli_defaults_and_overrides():
     assert args2.planner_turn_retries == 5
     assert args2.planner_capacity_retries == 7
     assert args2.planner_turn_retry_backoff_s == 12.5
+    assert args2.planner_turn_retry_max_backoff_s == 180.0
     assert args2.planner_wall_timeout_s == 3500.0
     validate_stateless_args(args2, argv=argv2)
     overrides = build_model_overrides(args2)
@@ -182,6 +186,14 @@ def test_stateless_cli_defaults_and_overrides():
             "--planner-turn-retry-backoff-s requires --planner stateless",
         ),
         (
+            ["--planner", "stateless", "--planner-turn-retry-max-backoff-s", "-1"],
+            "--planner-turn-retry-max-backoff-s must be a finite number >= 0",
+        ),
+        (
+            ["--planner", "codex", "--planner-turn-retry-max-backoff-s", "120"],
+            "--planner-turn-retry-max-backoff-s requires --planner stateless",
+        ),
+        (
             ["--planner", "stateless", "--planner-wall-timeout-s", "0"],
             "--planner-wall-timeout-s must be a finite number > 0",
         ),
@@ -243,6 +255,7 @@ def test_stateless_cli_help_works_with_and_without_planner(
         assert "--planner-turn-retries" in out
         assert "--planner-capacity-retries" in out
         assert "--planner-turn-retry-backoff-s" in out
+        assert "--planner-turn-retry-max-backoff-s" in out
         assert "--planner-wall-timeout-s" in out
         assert "--codex-stream-max-retries" in out
 
@@ -389,6 +402,7 @@ def test_build_planner_constructs_stateless_codex_and_api_loops(
         turn_retries=5,
         capacity_fast_retries=7,
         turn_retry_backoff_s=12.5,
+        turn_retry_max_backoff_s=180.0,
         wall_timeout_s=3500.0,
         codex_stream_max_retries=2,
         dashboard_events=NullDashboardEventSink(),
@@ -400,6 +414,7 @@ def test_build_planner_constructs_stateless_codex_and_api_loops(
     assert codex_planner.turn_retries == 5
     assert codex_planner.capacity_fast_retries == 7
     assert codex_planner.turn_retry_backoff_s == 12.5
+    assert codex_planner.turn_retry_max_backoff_s == 180.0
     assert codex_planner.wall_timeout_s == 3500.0
     assert codex_planner.backend.stream_max_retries == 2
     assert codex_planner.backend.request_max_retries == 2

@@ -1332,3 +1332,142 @@ def test_stateless_loop_retries_direct_codex_capacity_and_network_failures(
         "timeout_or_other",
         None,
     ]
+
+
+def test_stateless_loop_unbounded_capacity_retries_and_exponential_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+
+    # 1. Exponential backoff: 30 -> 60 -> 120 -> 240 -> 240 (+ jitter [0, 5]).
+    b_dummy = _FakeBackend([])
+    exp_loop = StatelessCodeLoop(
+        backend=b_dummy,
+        output_dir=tmp_path / "p_exp",
+        turn_retry_backoff_s=30.0,
+        turn_retry_max_backoff_s=240.0,
+    )
+    assert exp_loop.capacity_fast_retries is None
+    assert exp_loop.turn_retries == 3
+    for idx, expected_base in enumerate((30.0, 60.0, 120.0, 240.0, 240.0, 240.0)):
+        samples = [exp_loop._retry_backoff_seconds(idx) for _ in range(10)]
+        assert all(expected_base <= s <= expected_base + 5.0 for s in samples)
+
+    # 2. Default capacity_fast_retries=None survives >5 consecutive capacity hits and succeeds.
+    robot = _FakeRobotToolkit(tmp_path / "r_unbounded")
+    policy = CodePolicyTools(
+        robot,
+        output_dir=tmp_path / "p_unbounded",
+        exclude_tools=("observe",),
+        finish_any_tool=True,
+    )
+    b_many = _FakeBackend(
+        [
+            *[
+                BackendTurnResult(
+                    code=None,
+                    status="error",
+                    error=f"Selected model is at capacity ({i})",
+                    retryable=True,
+                    metadata={"retry_kind": "capacity_fast_retry"},
+                )
+                for i in range(8)
+            ],
+            BackendTurnResult(code="robo.finish(status='success', summary='survived')"),
+        ]
+    )
+    try:
+        res = StatelessCodeLoop(
+            backend=b_many,
+            output_dir=tmp_path / "p_unbounded",
+            max_cells=5,
+            turn_retry_backoff_s=0.0,
+        ).solve(system_prompt="SYS", user_message="task", toolkit=policy, max_turns=5)
+    finally:
+        policy.close()
+    assert res.stop_reason == "finish_requested"
+    assert res.stats["capacity_fast_retries"] == 8
+    assert res.stats["timeout_or_other_retries"] == 0
+    assert len(b_many.calls) == 9
+
+    # 3. Unbounded capacity retries still stop cleanly with wall_budget_exhausted once
+    #    exponential backoff exceeds remaining wall budget.
+    robot_w = _FakeRobotToolkit(tmp_path / "r_cap_wall")
+    policy_w = CodePolicyTools(
+        robot_w,
+        output_dir=tmp_path / "p_cap_wall",
+        exclude_tools=("observe",),
+        finish_any_tool=True,
+    )
+    b_cap_wall = _FakeBackend(
+        [
+            BackendTurnResult(
+                code=None,
+                status="error",
+                error=f"Selected model is at capacity ({i})",
+                retryable=True,
+                metadata={"retry_kind": "capacity_fast_retry"},
+            )
+            for i in range(10)
+        ]
+    )
+    # Use small wall budget (2.0s) with base=0.5s, cap=1.5s, min_attempt=0.4s:
+    # attempt 1 -> backoff ~0.5s (rem ~1.5 - 0.5 = 1.0 > 0.4, sleeps ~0.5s)
+    # attempt 2 -> backoff ~1.0s (rem ~1.5 - 1.0 = 0.5 > 0.4 or <= 0.4),
+    # eventually stops cleanly with wall_budget_exhausted well before attempt 10.
+    try:
+        res_w = StatelessCodeLoop(
+            backend=b_cap_wall,
+            output_dir=tmp_path / "p_cap_wall",
+            max_cells=5,
+            wall_timeout_s=1.8,
+            min_attempt_budget_s=0.4,
+            turn_retry_backoff_s=0.5,
+            turn_retry_max_backoff_s=2.0,
+        ).solve(system_prompt="SYS", user_message="task", toolkit=policy_w, max_turns=5)
+    finally:
+        policy_w.close()
+    assert res_w.stop_reason == "wall_budget_exhausted"
+    assert 1 <= len(b_cap_wall.calls) <= 3
+    report_w = json.loads(
+        (tmp_path / "p_cap_wall" / "stateless" / "report.json").read_text()
+    )
+    assert report_w["stop_reason"] == "wall_budget_exhausted"
+    assert "insufficient episode wall budget" in (report_w["stop_detail"] or "")
+
+    # 4. Ordinary timeout/transport retries remain capped at default 3.
+    robot_t = _FakeRobotToolkit(tmp_path / "r_timeout_cap")
+    policy_t = CodePolicyTools(
+        robot_t,
+        output_dir=tmp_path / "p_timeout_cap",
+        exclude_tools=("observe",),
+        finish_any_tool=True,
+    )
+    b_timeout = _FakeBackend(
+        [
+            BackendTurnResult(
+                code=None,
+                status="error",
+                error=f"stream disconnected ({i})",
+                retryable=True,
+                metadata={"retry_kind": "timeout_or_other"},
+            )
+            for i in range(6)
+        ]
+    )
+    try:
+        res_t = StatelessCodeLoop(
+            backend=b_timeout,
+            output_dir=tmp_path / "p_timeout_cap",
+            max_cells=5,
+            turn_retry_backoff_s=0.0,
+        ).solve(system_prompt="SYS", user_message="task", toolkit=policy_t, max_turns=5)
+    finally:
+        policy_t.close()
+    assert res_t.stop_reason == "host_error"
+    assert len(b_timeout.calls) == 4
+    report_t = json.loads(
+        (tmp_path / "p_timeout_cap" / "stateless" / "report.json").read_text()
+    )
+    assert report_t["stop_detail"] == "transient_retries_exhausted"
+    assert report_t["timeout_or_other_retries"] == 3

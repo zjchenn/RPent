@@ -380,10 +380,13 @@ def _run_dashboard_task(
                         ),
                         turn_retries=getattr(task_args, "planner_turn_retries", 3),
                         capacity_fast_retries=getattr(
-                            task_args, "planner_capacity_retries", 5
+                            task_args, "planner_capacity_retries", None
                         ),
                         turn_retry_backoff_s=getattr(
                             task_args, "planner_turn_retry_backoff_s", 30.0
+                        ),
+                        turn_retry_max_backoff_s=getattr(
+                            task_args, "planner_turn_retry_max_backoff_s", 240.0
                         ),
                         wall_timeout_s=getattr(
                             task_args, "planner_wall_timeout_s", None

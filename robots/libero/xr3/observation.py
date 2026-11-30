@@ -490,7 +490,6 @@ class MolmoSurfaceGrounding:
             "episode_id": observation.episode_id,
             "frame": "world",
             "units": "meter",
-            "pointing_source": "molmo",
             "scope": "visible surface measurement, not a gripper pose",
             "molmo_s": time.perf_counter() - started,
             "found": bool(answer.found),

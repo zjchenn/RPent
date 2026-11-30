@@ -47,7 +47,17 @@ from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 
-from rpent.cli.policy import configure_policy, planner_policy, validate_policy_options
+from rpent.cli.policy import (
+    build_model_overrides,
+    configure_policy,
+    planner_policy,
+    validate_policy_options,
+)
+from rpent.cli.stateless import (
+    add_stateless_cli_args,
+    apply_stateless_cli_defaults,
+    validate_stateless_args,
+)
 from rpent.dashboard.events import (
     NullDashboardEventSink,
     RunStartedEvent,
@@ -169,11 +179,13 @@ def _build_argparser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--planner",
         default="api",
-        choices=[*CHECK_PLANNERS, "flash"],
+        choices=[*CHECK_PLANNERS, "flash", "stateless"],
         help="Planner backend. Online planners use an LLM in the loop; "
+        "stateless runs an XR3-aligned stateless submit-then-execute Python loop; "
         "flash is evaluation-only and replays a plan from memory, re-localizing "
         "each waypoint's anchor.",
     )
+    add_stateless_cli_args(ap)
     ap.add_argument(
         "--policy-mode",
         choices=["tools", "code"],
@@ -440,6 +452,16 @@ def _start_continuation_session(
         dashboard_events=dashboard_events,
         no_images=args.no_images,
         interactive=args.tui,
+        stateless_backend=args.stateless_backend,
+        max_cells=args.max_cells,
+        max_input_tokens=args.max_input_tokens,
+        stateless_tool_choice=args.stateless_tool_choice,
+        turn_retries=args.planner_turn_retries,
+        capacity_fast_retries=args.planner_capacity_retries,
+        turn_retry_backoff_s=args.planner_turn_retry_backoff_s,
+        wall_timeout_s=args.planner_wall_timeout_s,
+        codex_stream_max_retries=args.codex_stream_max_retries,
+        model_overrides=build_model_overrides(args),
     )
     session_message = _handoff_message(
         output_dir,
@@ -494,6 +516,7 @@ def main() -> int:
     # which robot's flags to add and whether to make its required flags optional.
     early, _ = parser.parse_known_args()
     parser.set_defaults(reasoning_effort="high" if early.planner == "api" else "none")
+    apply_stateless_cli_defaults(parser, early, sys.argv[1:])
 
     # --env is a deprecated alias for --robot; resolve it before loading the spec.
     if early.env_name is not None:
@@ -525,8 +548,10 @@ def main() -> int:
     args = parser.parse_args()
     args.robot_name = early.robot_name
     try:
+        validate_stateless_args(args, argv=sys.argv[1:])
         validate_policy_options(args, robot_spec)
         validate_subagent(args.planner, args.subagent)
+        build_model_overrides(args)
     except ValueError as exc:
         parser.error(str(exc))
     if "--interactive" in sys.argv or "-i" in sys.argv:
@@ -610,7 +635,11 @@ def main() -> int:
         args.memory_dir = None
         args.memory_repo = None
         args.auto_merge_memory = False
-        args.model = resolve_model(args.planner, args.model)
+        args.model = resolve_model(
+            args.planner,
+            args.model,
+            stateless_backend=getattr(args, "stateless_backend", "codex"),
+        )
         if hasattr(args, "memory_version"):
             args.memory_version = "auto"
     elif args.explore and args.memory_profile == "hf":
@@ -682,6 +711,16 @@ def main() -> int:
         dashboard_events=dashboard_events,
         no_images=args.no_images,
         interactive=args.tui,
+        stateless_backend=args.stateless_backend,
+        max_cells=args.max_cells,
+        max_input_tokens=args.max_input_tokens,
+        stateless_tool_choice=args.stateless_tool_choice,
+        turn_retries=args.planner_turn_retries,
+        capacity_fast_retries=args.planner_capacity_retries,
+        turn_retry_backoff_s=args.planner_turn_retry_backoff_s,
+        wall_timeout_s=args.planner_wall_timeout_s,
+        codex_stream_max_retries=args.codex_stream_max_retries,
+        model_overrides=build_model_overrides(args),
     )
     prompt_vars = {**prompt_vars, "output_dir": output_dir}
     user_msg = robot_spec.prompts.render("user", variables=prompt_vars)

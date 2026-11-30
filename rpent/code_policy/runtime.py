@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import enum
 import math
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -25,7 +27,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from rpent.code_policy.sandbox import worker_command
+from rpent.code_policy.sandbox import worker_launch_spec
 from rpent.code_policy.worker import encode_message, read_message
 
 MAX_SOURCE_BYTES = 64 * 1024
@@ -57,17 +59,30 @@ class CodeSession:
         dispatch: Callable[[str, dict[str, Any]], dict[str, Any]],
         workspace: Path,
         on_interrupt: Callable[[], None] | None = None,
+        data_tools: dict[str, list[str]] | None = None,
+        data_prefix: str = "data_",
+        finish_any_tool: bool = False,
     ) -> None:
         self._tools = frozenset(tools)
+        self._data_tools = {
+            str(key): list(params) for key, params in (data_tools or {}).items()
+        }
+        self._data_prefix = data_prefix
+        self._data_tool_names = frozenset(
+            f"{self._data_prefix}{name}" for name in self._data_tools
+        )
+        self._finish_any_tool = bool(finish_any_tool)
         self._dispatch = dispatch
         self._workspace = Path(workspace).resolve()
         self._on_interrupt = on_interrupt
         self._condition = threading.Condition()
         self._state = _State.IDLE
         self._process: subprocess.Popen[bytes] | None = None
+        self._kill_process_group = False
         self._interruption: str | None = None
         self._timed_out = False
         self._cell = 0
+        self._namespace_epoch = 0
 
     @property
     def cell(self) -> int:
@@ -75,17 +90,27 @@ class CodeSession:
         with self._condition:
             return self._cell
 
+    @property
+    def namespace_epoch(self) -> int:
+        """Return how many times the worker namespace has been reset."""
+        with self._condition:
+            return self._namespace_epoch
+
     def _start(self) -> subprocess.Popen[bytes]:
         # Called under the state lock so cancel cannot miss a newly started worker.
         scratch = self._workspace / "scratch"
         scratch.mkdir(parents=True, exist_ok=True)
+        command, popen_kwargs = worker_launch_spec(scratch)
+        cwd = popen_kwargs.pop("cwd", self._workspace)
+        self._kill_process_group = bool(popen_kwargs.get("start_new_session"))
         with (self._workspace / "worker.stderr.log").open("ab") as diagnostics:
             process = subprocess.Popen(
-                worker_command(scratch),
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=diagnostics,
-                cwd=self._workspace,
+                cwd=cwd,
+                **popen_kwargs,
             )
         self._process = process
         return process
@@ -100,12 +125,20 @@ class CodeSession:
                 self._state = _State.STOPPING
             elif self._state is _State.IDLE:
                 self._state = _State.STOPPED
+                if self._process is not None:
+                    self._namespace_epoch += 1
             else:
                 return
             self._interruption = reason
             self._timed_out = timeout
             if self._process is not None and self._process.poll() is None:
-                self._process.kill()
+                if self._kill_process_group:
+                    try:
+                        os.killpg(self._process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    self._process.kill()
         if self._on_interrupt is not None:
             self._on_interrupt()
 
@@ -164,16 +197,18 @@ class CodeSession:
                     ) from exc
                 if ready.get("kind") != "ready":
                     raise ValueError("Expected Python worker startup confirmation")
-            process.stdin.write(
-                encode_message(
-                    {
-                        "kind": "execute",
-                        "code": code,
-                        "filename": filename,
-                        "tools": sorted(self._tools),
-                    }
-                )
-            )
+            execute_payload: dict[str, Any] = {
+                "kind": "execute",
+                "code": code,
+                "filename": filename,
+                "tools": sorted(self._tools),
+            }
+            if self._data_tools:
+                execute_payload["data_tools"] = self._data_tools
+                execute_payload["data_prefix"] = self._data_prefix
+            if self._finish_any_tool:
+                execute_payload["finish_any_tool"] = True
+            process.stdin.write(encode_message(execute_payload))
             process.stdin.flush()
             while True:
                 message = read_message(process.stdout)
@@ -214,6 +249,7 @@ class CodeSession:
                 self._reap(process)
                 with self._condition:
                     self._state = _State.STOPPED
+                    self._namespace_epoch += 1
                     self._condition.notify_all()
             result.update(
                 interrupted=interrupted,
@@ -227,7 +263,7 @@ class CodeSession:
 
     def _call(self, message: dict[str, Any]) -> bytes:
         name, arguments = message.get("name"), message.get("arguments")
-        if name not in self._tools:
+        if name not in self._tools and name not in self._data_tool_names:
             raise ValueError(f"Unregistered Python tool: {name}")
         if not isinstance(arguments, dict):
             raise ValueError("Python tool arguments must be an object")

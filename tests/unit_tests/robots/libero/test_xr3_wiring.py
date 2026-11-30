@@ -246,7 +246,13 @@ def test_xr3_get_toolkit_and_prompt_bundle_dispatch(
     assert extra_vars == {"task_language": env.task_language}
 
     code_sys = spec.prompts.code_system({**config.prompt_vars, **extra_vars})
-    assert set(code_sys) == {"GENERAL", "NATIVE_MOTION_DETAILS", "CAPABILITIES", "TASK"}
+    assert set(code_sys) == {
+        "GENERAL",
+        "NATIVE_MOTION_DETAILS",
+        "SEMANTIC_MAP",
+        "CAPABILITIES",
+        "TASK",
+    }
     assert code_sys["TASK"] == env.task_language
 
     tk = robot_spec.get_toolkit(

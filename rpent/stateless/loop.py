@@ -117,6 +117,33 @@ def _classify_cell_stop_reason(
     return "cell_complete"
 
 
+def _turn_image_records(
+    turn_images: list[TurnImage],
+    turn_result: BackendTurnResult | None = None,
+) -> list[dict[str, Any]]:
+    meta = turn_result.metadata if turn_result is not None else {}
+    saved = meta.get("input_images") if isinstance(meta, Mapping) else None
+    if isinstance(saved, list) and len(saved) == len(turn_images):
+        return [dict(item) for item in saved if isinstance(item, Mapping)]
+    return [{"label": img.label, **img.meta} for img in turn_images]
+
+
+def _turn_observability_fields(
+    turn_result: BackendTurnResult | None,
+) -> dict[str, Any]:
+    if turn_result is None or not isinstance(turn_result.metadata, Mapping):
+        return {}
+    meta = turn_result.metadata
+    extra: dict[str, Any] = {}
+    if meta.get("reasoning"):
+        extra["reasoning"] = meta["reasoning"]
+    if meta.get("thread_id"):
+        extra["thread_id"] = meta["thread_id"]
+    if meta.get("turn_id"):
+        extra["turn_id"] = meta["turn_id"]
+    return extra
+
+
 class StatelessCodeLoop(Planner):
     """Run a robot-agnostic stateless submit-then-execute Python code loop.
 
@@ -590,14 +617,30 @@ class StatelessCodeLoop(Planner):
                 total_reasoning_output_tokens += turn_reasoning_output_tokens
                 total_requests += turn_requests
 
-                turn_usage = {
+                result_meta = (
+                    turn_result.metadata
+                    if isinstance(turn_result.metadata, Mapping)
+                    else {}
+                )
+                usage_observed = bool(
+                    result_meta.get("usage_observed")
+                    or turn_requests > 0
+                    or turn_input_tokens > 0
+                    or turn_output_tokens > 0
+                )
+                turn_usage: dict[str, Any] = {
                     "input_tokens": turn_input_tokens,
                     "cached_input_tokens": turn_cached_input_tokens,
                     "output_tokens": turn_output_tokens,
                     "reasoning_output_tokens": turn_reasoning_output_tokens,
                     "requests": turn_requests,
                     "estimated_input_tokens": estimated_tokens,
+                    "usage_observed": usage_observed,
                 }
+                if result_meta.get("usage_detail"):
+                    turn_usage["detail"] = result_meta["usage_detail"]
+                turn_image_records = _turn_image_records(turn_images, turn_result)
+                observability_fields = _turn_observability_fields(turn_result)
                 self.dashboard_events.emit(
                     UsageEvent(
                         inp=total_input_tokens,
@@ -613,11 +656,10 @@ class StatelessCodeLoop(Planner):
                         payload={
                             "planner_turn": turn,
                             "request_text": user_text,
-                            "images": [
-                                {"label": img.label, **img.meta} for img in turn_images
-                            ],
+                            "images": turn_image_records,
                             "code": None,
                             "usage": turn_usage,
+                            **observability_fields,
                             "submission_attempts": list(
                                 turn_result.submission_attempts
                             ),
@@ -645,11 +687,10 @@ class StatelessCodeLoop(Planner):
                         payload={
                             "planner_turn": turn,
                             "request_text": user_text,
-                            "images": [
-                                {"label": img.label, **img.meta} for img in turn_images
-                            ],
+                            "images": turn_image_records,
                             "code": None,
                             "usage": turn_usage,
+                            **observability_fields,
                             "submission_attempts": list(
                                 turn_result.submission_attempts
                             ),
@@ -675,11 +716,10 @@ class StatelessCodeLoop(Planner):
                         payload={
                             "planner_turn": turn,
                             "request_text": user_text,
-                            "images": [
-                                {"label": img.label, **img.meta} for img in turn_images
-                            ],
+                            "images": turn_image_records,
                             "code": None,
                             "usage": turn_usage,
+                            **observability_fields,
                             "submission_attempts": list(
                                 turn_result.submission_attempts
                             ),
@@ -703,11 +743,10 @@ class StatelessCodeLoop(Planner):
                         payload={
                             "planner_turn": turn,
                             "request_text": user_text,
-                            "images": [
-                                {"label": img.label, **img.meta} for img in turn_images
-                            ],
+                            "images": turn_image_records,
                             "code": None,
                             "usage": turn_usage,
+                            **observability_fields,
                             "submission_attempts": list(
                                 turn_result.submission_attempts
                             ),
@@ -744,13 +783,12 @@ class StatelessCodeLoop(Planner):
                         payload={
                             "planner_turn": turn,
                             "request_text": user_text,
-                            "images": [
-                                {"label": img.label, **img.meta} for img in turn_images
-                            ],
+                            "images": turn_image_records,
                             "code": code,
                             "accepted_cell": turn_result.accepted_cell,
                             "tool_call_id": turn_result.tool_call_id,
                             "usage": turn_usage,
+                            **observability_fields,
                             "submission_elapsed_s": round(turn_result.elapsed_s, 4),
                             "submission_attempts": list(
                                 turn_result.submission_attempts
@@ -842,13 +880,12 @@ class StatelessCodeLoop(Planner):
                     payload={
                         "planner_turn": turn,
                         "request_text": user_text,
-                        "images": [
-                            {"label": img.label, **img.meta} for img in turn_images
-                        ],
+                        "images": turn_image_records,
                         "code": code,
                         "accepted_cell": turn_result.accepted_cell,
                         "tool_call_id": turn_result.tool_call_id,
                         "usage": turn_usage,
+                        **observability_fields,
                         "submission_elapsed_s": round(turn_result.elapsed_s, 4),
                         "submission_attempts": list(turn_result.submission_attempts),
                         "transient_retries": turn_retries_used,

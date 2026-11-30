@@ -1104,7 +1104,13 @@ def test_infrastructure_error_fail_closed_for_motion_and_molmo_rpc(tmp_path):
     )
     mp_res = tk_mp.execute_tool(
         "move_pose",
-        {"target": {"query": "red mug", "camera": "agentview", "offset_xyz": [0, 0, 0.05]}},
+        {
+            "target": {
+                "query": "red mug",
+                "camera": "agentview",
+                "offset_xyz": [0, 0, 0.05],
+            }
+        },
     )
     assert not mp_res.is_error
     assert mp_res.data["result"]["status"] == "infrastructure_error"

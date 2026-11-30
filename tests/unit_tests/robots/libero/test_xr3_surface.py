@@ -1279,10 +1279,12 @@ def test_molmo_pointing_mode_blocks_direct_xyz_and_grounds_query(tmp_path):
     assert blocked.data["result"]["status"] == "argument_error"
     assert "direct xyz is disabled" in blocked.data["result"]["error"]
 
-    # ground(query=...) succeeds and records measurement.
+    # ground(query=...) succeeds and records measurement (XR3 MolmoGrounding omits pointing_source).
     g = tk.execute_tool("ground", {"query": "red mug rim", "camera": "agentview"})
     assert g.data["result"]["status"] == "completed"
     assert g.data["result"]["pixel_xy"] == [5, 2]
+    assert "pointing_source" not in g.data["result"]
+    assert "pointing_source" not in g.data["state"]["measurements"][-1]
     assert molmo.queries[0] == "red mug rim"
 
 

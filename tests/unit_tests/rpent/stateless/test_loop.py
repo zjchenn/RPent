@@ -599,15 +599,83 @@ def test_stateless_loop_exception_timeout_namespace_epoch_and_act_range(
     # Turn 2 sees cell 1 exception and epoch 0; Turn 3 sees cell 2 timeout/reset and epoch 1.
     t2_ctx = backend.calls[1]["context"]
     assert t2_ctx["namespace_epoch"] == 0
-    assert t2_ctx["session_history"][0]["stop_reason"] == "exception"
+    assert t2_ctx["session_history"][0]["stop_reason"] == "python_exception"
     assert t2_ctx["session_history"][0]["act_range"] == [0, 1]
 
     t3_ctx = backend.calls[2]["context"]
     assert t3_ctx["namespace_epoch"] == 1
-    assert t3_ctx["session_history"][1]["stop_reason"] == "timeout"
+    assert t3_ctx["session_history"][1]["stop_reason"] == "python_timeout"
     assert t3_ctx["session_history"][1]["namespace_reset"] is True
     assert t3_ctx["session_history"][1]["act_range"] == [1, 2]
     assert len(t3_ctx["state"]["step_feedback"]) == 2
+
+
+def test_stateless_loop_classifies_act_call_limit_and_worker_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from rpent.stateless.loop import _classify_cell_stop_reason
+
+    assert (
+        _classify_cell_stop_reason({"interrupted": True}, None) == "worker_interrupted"
+    )
+    assert _classify_cell_stop_reason({"timed_out": True}, None) == "python_timeout"
+    assert (
+        _classify_cell_stop_reason(
+            {"act_call_limit_reached": True, "exception": {"type": "RuntimeError"}},
+            None,
+        )
+        == "act_call_limit"
+    )
+    assert (
+        _classify_cell_stop_reason({"exception": {"type": "ValueError"}}, None)
+        == "python_exception"
+    )
+    assert _classify_cell_stop_reason({}, None) == "cell_complete"
+
+    # End-to-end through CodePolicyTools._dispatch when exceeding max_calls=2.
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _FakeRobotToolkit(tmp_path / "robot")
+    policy = CodePolicyTools(
+        robot,
+        output_dir=tmp_path,
+        max_calls=2,
+        exclude_tools=("observe",),
+        finish_any_tool=True,
+    )
+
+    def run_cell(code: str, cell_num: int) -> dict[str, Any]:
+        if cell_num == 1:
+            policy._dispatch("ground", {"pixel_xy": [1, 2]})
+            policy._dispatch("ground", {"pixel_xy": [3, 4]})
+            try:
+                policy._dispatch("ground", {"pixel_xy": [5, 6]})
+            except RuntimeError as exc:
+                return {"exception": {"type": "RuntimeError", "message": str(exc)}}
+            return {}
+        policy._dispatch("move_pose", {"xyz": [0.2, 0.2, 0.2], "succeed": True})
+        return {}
+
+    _bind_inprocess_executor(policy, monkeypatch, run_cell)
+    backend = _FakeBackend(
+        [
+            BackendTurnResult(code="call_3_times()", requests=1),
+            BackendTurnResult(
+                code="robo.move_pose(xyz=[0.2,0.2,0.2], succeed=True)", requests=1
+            ),
+        ]
+    )
+    loop = StatelessCodeLoop(backend=backend, output_dir=tmp_path, max_cells=5)
+    try:
+        result = loop.solve(
+            system_prompt="SYS", user_message="task", toolkit=policy, max_turns=5
+        )
+    finally:
+        policy.close()
+
+    assert result.stop_reason == "native_task_success"
+    t2_ctx = backend.calls[1]["context"]
+    assert t2_ctx["session_history"][0]["stop_reason"] == "act_call_limit"
+    assert t2_ctx["session_history"][0]["primitive_call_count"] == 2
 
 
 def test_stateless_loop_retries_transient_turn_failures_with_same_state_then_succeeds(

@@ -31,6 +31,7 @@ from rpent.planner.capabilities import InputTokenBudgetExceeded
 PYTHON_TOOL_NAME = "python"
 DEFAULT_MAX_INPUT_TOKENS = 300_000
 DEFAULT_MAX_CELLS = 120
+DEFAULT_MAX_DATA_BYTES = 256 * 1024 * 1024
 DEFAULT_STATELESS_CODE_TIMEOUT_S = 600.0
 DEFAULT_STATELESS_CODE_MAX_CALLS = 32
 DEFAULT_MAX_SUBMISSION_RETRIES = 3
@@ -72,6 +73,7 @@ class StatelessLimits:
     timeout_s: float = DEFAULT_STATELESS_CODE_TIMEOUT_S
     max_act_calls: int = DEFAULT_STATELESS_CODE_MAX_CALLS
     max_cells: int = DEFAULT_MAX_CELLS
+    max_data_bytes: int = DEFAULT_MAX_DATA_BYTES
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
@@ -80,12 +82,15 @@ class StatelessLimits:
             raise ValueError("max_act_calls must be a positive integer")
         if type(self.max_cells) is not int or self.max_cells <= 0:
             raise ValueError("max_cells must be a positive integer")
+        if type(self.max_data_bytes) is not int or self.max_data_bytes <= 0:
+            raise ValueError("max_data_bytes must be a positive integer")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "timeout_s": float(self.timeout_s),
             "max_act_calls": self.max_act_calls,
             "max_cells": self.max_cells,
+            "max_data_bytes": self.max_data_bytes,
         }
 
 

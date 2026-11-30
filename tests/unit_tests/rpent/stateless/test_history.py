@@ -175,7 +175,12 @@ def test_build_turn_context_single_copy_history_and_act_range():
     assert ctx["feedback_policy"] == FEEDBACK_POLICY
     assert ctx["namespace_epoch"] == 1
     assert "cell_feedback" not in ctx
-    assert ctx["limits"] == {"timeout_s": 600.0, "max_act_calls": 32, "max_cells": 120}
+    assert ctx["limits"] == {
+        "timeout_s": 600.0,
+        "max_act_calls": 32,
+        "max_cells": 120,
+        "max_data_bytes": 256 * 1024 * 1024,
+    }
     assert ctx["budget"]["task_cells_limit"] == 120
     assert ctx["budget"]["task_cells_executed"] == 3
     assert ctx["budget"]["task_cells_remaining"] == 117
@@ -221,3 +226,16 @@ def test_project_history_rejects_mismatched_counts_and_unknown_policy():
     }
     assert project_history(already) == already
     assert project_step_feedback([]) == []
+
+
+def test_stateless_limits_validates_max_data_bytes():
+    limits = StatelessLimits()
+    assert limits.max_data_bytes == 256 * 1024 * 1024
+    assert limits.to_dict()["max_data_bytes"] == 256 * 1024 * 1024
+
+    custom = StatelessLimits(max_data_bytes=1024)
+    assert custom.to_dict()["max_data_bytes"] == 1024
+
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="max_data_bytes"):
+            StatelessLimits(max_data_bytes=bad)  # type: ignore[arg-type]

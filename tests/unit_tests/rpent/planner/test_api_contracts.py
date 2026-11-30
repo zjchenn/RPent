@@ -1819,7 +1819,8 @@ def test_background_narrator_isolated_idempotent_and_cancelled(tmp_path):
     assert starts == ["scene_narrator started.", "scene_narrator is already running."]
     assert child_prompts == ["Start narrating the scene."]
     assert child_stopped.is_set()
-    assert result.stats["turns_used"] == 3
+    # #350 counts Toolkit tool calls (finish=1), not subagent start_scene_narrator.
+    assert result.stats["turns_used"] == 1
     calls = [
         call for record in toolkit.state.planner_records() for call in record.tool_calls
     ]

@@ -36,6 +36,52 @@ def test_stateless_system_prompt_sections_and_explanation_toggle():
     assert "explanation" in with_expl
 
 
+def test_prompt_bundle_deduplicates_robot_supplied_explanation_guidance():
+    from rpent.robots.prompt_bundle import PromptBundle
+
+    def robot_with_explanation(variables):
+        body = "Robot motion rules."
+        if (variables or {}).get("code_explanation"):
+            body += (
+                "\nInclude an ENGLISH explanation keyword argument in every "
+                "single-ACT robo method call: state target and expected effect."
+            )
+        return {"GENERAL": body}
+
+    def robot_without_explanation(variables):
+        del variables
+        return {"GENERAL": "Robot motion rules only."}
+
+    vars_on = {
+        "policy_mode": "code",
+        "planner": "stateless",
+        "code_explanation": True,
+        "code_policy_api": "### robo.finish()",
+    }
+
+    bundle_custom = PromptBundle(
+        system=lambda _: "tools",
+        user=lambda _: "user",
+        code_system=robot_with_explanation,
+    )
+    rendered_custom = bundle_custom.render("system", variables=vars_on)
+    assert "Include an ENGLISH explanation keyword argument" in rendered_custom
+    assert "Action explanation" not in rendered_custom
+    assert rendered_custom.lower().count("explanation keyword argument") == 1
+
+    bundle_generic = PromptBundle(
+        system=lambda _: "tools",
+        user=lambda _: "user",
+        code_system=robot_without_explanation,
+    )
+    rendered_generic = bundle_generic.render("system", variables=vars_on)
+    assert "Action explanation" in rendered_generic
+    assert (
+        rendered_generic.lower().replace("`", "").count("explanation keyword argument")
+        == 1
+    )
+
+
 def test_stateless_api_reference_renders_robo_and_data_tools():
     @tool
     def move_pose(xyz: list[float]) -> ToolResult:

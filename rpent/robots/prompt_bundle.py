@@ -46,13 +46,29 @@ class PromptBundle:
     ) -> str:
         """Render one prompt variant (``"system"`` or ``"user"``)."""
         if variant == "system" and (variables or {}).get("policy_mode") == "code":
-            prompt = {
-                **code_policy_system_prompt(),
-                "Robot operating knowledge": self.code_system(variables)
-                if self.code_system
-                else None,
-                "API reference": "{{code_policy_api}}",
-            }
+            if (variables or {}).get("planner") == "stateless":
+                from rpent.prompt.stateless_code import (
+                    system_prompt as stateless_code_system_prompt,
+                )
+
+                prompt: PromptNode = {
+                    **stateless_code_system_prompt(variables),
+                    "Robot operating knowledge": self.code_system(variables)
+                    if self.code_system
+                    else None,
+                    "API reference": "{{code_policy_api}}",
+                    "Execution limits": "{{execution_limits}}"
+                    if "execution_limits" in (variables or {})
+                    else None,
+                }
+            else:
+                prompt = {
+                    **code_policy_system_prompt(),
+                    "Robot operating knowledge": self.code_system(variables)
+                    if self.code_system
+                    else None,
+                    "API reference": "{{code_policy_api}}",
+                }
         else:
             prompt = getattr(self, variant)(variables)
         return format_prompt(prompt, variables=variables)

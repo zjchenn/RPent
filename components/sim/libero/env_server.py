@@ -109,6 +109,8 @@ def make_env(
     seed: int,
     suite_name: str = "libero_spatial",
     max_episode_steps: int = 10000,
+    *,
+    deterministic_reset: bool = True,
 ) -> LiberoEnv:
     """Build a single-env LiberoEnv pinned to ``task_id`` / ``seed``."""
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
@@ -132,8 +134,14 @@ def make_env(
     )
     from components.sim.libero.contacts import pad_contact_worker_port
 
-    with pad_contact_worker_port(LiberoEnv):
-        return LiberoEnv(
+    env_class: type = LiberoEnv
+    if deterministic_reset:
+        from components.sim.libero.reset_seed import deterministic_libero_class
+
+        env_class = deterministic_libero_class(env_class)
+
+    with pad_contact_worker_port(env_class):
+        return env_class(
             cfg=cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
         )
 
@@ -372,6 +380,13 @@ def main():
         help="watch parent process via stdin pipe and exit when it dies",
     )
     p.add_argument(
+        "--deterministic-reset",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Seed Python random and np.random singletons inside the LIBERO "
+        "worker before env creation and on every seed() call (XR3 parity).",
+    )
+    p.add_argument(
         "--cuda-device",
         type=int,
         default=None,
@@ -408,11 +423,14 @@ def main():
 
         torch.cuda.set_device(args.cuda_device)
 
+    from components.sim.libero.reset_seed import RESET_PROTOCOL
+
     raw_env = make_env(
         args.task,
         args.seed,
         suite_name=args.suite,
         max_episode_steps=args.max_episode_steps,
+        deterministic_reset=args.deterministic_reset,
     )
     facade = LiberoEnvFacade(
         raw_env,
@@ -421,6 +439,7 @@ def main():
             "task": args.task,
             "seed": args.seed,
             "max_episode_steps": args.max_episode_steps,
+            "reset_protocol": RESET_PROTOCOL if args.deterministic_reset else None,
         },
     )
     try:

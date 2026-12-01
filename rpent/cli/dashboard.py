@@ -348,6 +348,7 @@ def _run_dashboard_task(
                         robot_name=args.robot_name,
                         base_url=args.base_url,
                         model=task_args.model,
+                        subagent=task_args.subagent,
                         memory_dir=run_config.prompt_vars.get("memory_dir"),
                         use_memory=run_config.use_memory,
                         max_tokens=args.max_tokens,

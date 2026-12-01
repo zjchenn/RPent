@@ -748,6 +748,7 @@ def _init_runtime(
 ) -> tuple[list[ProcessDaemon], dict[str, Any]]:
     """Initialize every LIBERO component, or only ``components`` when given."""
     from components.models.sam3.client import Sam3Client
+    from components.sim.libero.reset_seed import RESET_PROTOCOL
     from robots.libero.env_client import LiberoEnvClient
 
     starters = {
@@ -764,6 +765,7 @@ def _init_runtime(
                     "task": args.task,
                     "seed": args.seed,
                     "max_episode_steps": args.max_episode_steps,
+                    "reset_protocol": RESET_PROTOCOL,
                 },
             )
         },

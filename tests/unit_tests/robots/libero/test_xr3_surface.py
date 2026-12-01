@@ -224,11 +224,14 @@ def _make_toolkit(
     pointing_mode: str = "pixel",
     molmo_client: Any = None,
     image_size: int = 16,
+    runtime_kwargs_extra: dict[str, Any] | None = None,
 ) -> tuple[Xr3LiberoToolkit, FakeLiberoEnv]:
     fake_env = env or FakeLiberoEnv(image_size=image_size)
     runtime_kwargs: dict[str, Any] = {"env": fake_env}
     if molmo_client is not None:
         runtime_kwargs["molmo_client"] = molmo_client
+    if runtime_kwargs_extra:
+        runtime_kwargs.update(runtime_kwargs_extra)
     tk = Xr3LiberoToolkit(
         runtime_kwargs=runtime_kwargs,
         dashboard_events=NullDashboardEventSink(),

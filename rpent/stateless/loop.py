@@ -38,6 +38,7 @@ from rpent.dashboard.events import (
 from rpent.dashboard.interaction import DashboardInteractionPort
 from rpent.planner.base import Planner, PlannerResult
 from rpent.planner.capabilities import InputTokenBudgetExceeded
+from rpent.planner.stop import normalize_stop_info
 from rpent.prompt.stateless_code import adapt_stateless_system_prompt
 from rpent.stateless.contracts import (
     DEFAULT_CAPACITY_FAST_RETRIES,
@@ -100,6 +101,69 @@ def _extract_observation(
             label = _format_camera_label(meta, index)
             turn_images.append(TurnImage(label=label, png_bytes=png_bytes, meta=meta))
     return obs_state, turn_images
+
+
+_STATELESS_STOP_CATEGORIES: dict[str, str] = {
+    "finish": "finish",
+    "finish_requested": "finish",
+    "native_task_success": "finish",
+    "cell_budget": "budget",
+    "native_horizon_truncated": "budget",
+    "step_budget": "budget",
+    "token_window_exceeded": "budget",
+    "wall_budget_exhausted": "timeout",
+    "model_returned_without_code": "completed",
+    "cancelled": "cancelled",
+    "interrupted": "cancelled",
+    "host_error": "error",
+    "execution_state_unknown": "error",
+}
+
+
+def _build_stateless_stop_info(
+    *,
+    stop_reason: str | None,
+    finish_result: Mapping[str, Any] | None,
+    error: str | None,
+    execution_certain: bool,
+    cleanup_complete: bool,
+    process_interrupted: bool,
+) -> dict[str, Any]:
+    """Build a #352-compatible ``stop_info`` payload preserving raw stateless reasons."""
+    finish_accepted = (
+        isinstance(finish_result, Mapping) and finish_result.get("_finish") is True
+    )
+    category: str | None = (
+        _STATELESS_STOP_CATEGORIES.get(stop_reason) if stop_reason else None
+    )
+    if stop_reason == "model_returned_without_code" and error is not None:
+        category = "error"
+    elif category is None and finish_accepted and error is None:
+        category = "finish"
+
+    is_uncertain_state = stop_reason == "execution_state_unknown"
+    effective_certain = bool(execution_certain and not is_uncertain_state)
+    result_delivery_complete = (
+        stop_reason not in {"host_error", "execution_state_unknown"}
+        and not process_interrupted
+    )
+    raw: dict[str, Any] = {
+        "execution_certain": effective_certain,
+        "result_delivery_complete": result_delivery_complete,
+        "cleanup_complete": bool(cleanup_complete),
+        "allow_new_session": False,
+        "process_interrupted": bool(process_interrupted),
+    }
+    if stop_reason:
+        raw["reason"] = stop_reason
+    if category is not None:
+        raw["category"] = category
+    return normalize_stop_info(
+        raw,
+        reason=stop_reason,
+        error=error,
+        finish_accepted=finish_accepted,
+    )
 
 
 def _classify_cell_stop_reason(
@@ -309,6 +373,9 @@ class StatelessCodeLoop(Planner):
         stop_reason: str | None = None
         stop_detail: str | None = None
         error: str | None = None
+        execution_certain = True
+        process_interrupted = False
+        cleanup_complete = True
         turns_used = 0
         cells_executed = 0
         total_tool_calls = 0
@@ -774,12 +841,16 @@ class StatelessCodeLoop(Planner):
                 exec_started = time.monotonic()
                 exec_result = toolkit.execute_tool("python", {"code": code})
                 exec_elapsed = time.monotonic() - exec_started
+                execution_certain = not bool(
+                    getattr(exec_result, "execution_uncertain", False)
+                )
 
                 if (
                     isinstance(exec_result.data, Mapping)
                     and exec_result.data.get("code") == "tool_cancelled"
                 ):
                     stop_reason = "cancelled"
+                    process_interrupted = True
                     self._write_turn_artifact(
                         turn=turn,
                         payload={
@@ -914,6 +985,9 @@ class StatelessCodeLoop(Planner):
                     break
                 if exec_result.data.get("code") == "tool_cancelled":
                     stop_reason = "cancelled"
+                    process_interrupted = True
+                    if cell_record["interrupted"]:
+                        execution_certain = False
                     break
                 if cells_executed >= effective_max_cells:
                     stop_reason = "cell_budget"
@@ -923,6 +997,7 @@ class StatelessCodeLoop(Planner):
                     stop_reason = "cell_budget"
         except KeyboardInterrupt:
             stop_reason = "cancelled"
+            process_interrupted = True
             raise
         except Exception as exc:
             stop_reason = "host_error"
@@ -935,11 +1010,24 @@ class StatelessCodeLoop(Planner):
             try:
                 self.backend.close()
             except Exception:
+                cleanup_complete = False
                 logger.exception("Failed to close stateless backend")
+
+            if stop_reason == "cancelled":
+                process_interrupted = True
+            stop_info = _build_stateless_stop_info(
+                stop_reason=stop_reason,
+                finish_result=finish_result,
+                error=error,
+                execution_certain=execution_certain,
+                cleanup_complete=cleanup_complete,
+                process_interrupted=process_interrupted,
+            )
 
             elapsed_total = round(time.monotonic() - started, 4)
             report = {
                 "stop_reason": stop_reason,
+                "stop_info": stop_info,
                 "stop_detail": stop_detail,
                 "cells": cells_executed,
                 "turns": turns_used,
@@ -986,6 +1074,7 @@ class StatelessCodeLoop(Planner):
             stats=stats,
             error=error,
             stop_reason=stop_reason,
+            stop_info=stop_info,
         )
 
     def _write_turn_artifact(self, *, turn: int, payload: dict[str, Any]) -> None:

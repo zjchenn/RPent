@@ -1613,3 +1613,183 @@ def test_stateless_loop_writes_input_image_paths_reasoning_and_usage_detail(
     assert turn1["turn_id"] == "turn_obs"
     assert turn1["usage"]["usage_observed"] is True
     assert turn1["usage"]["detail"] == {"total": {"input_tokens": 1500}}
+
+
+@pytest.mark.parametrize(
+    (
+        "stop_reason",
+        "finish_result",
+        "error",
+        "expected_category",
+        "expected_resolved_category",
+        "expected_certain",
+    ),
+    [
+        (
+            "finish_requested",
+            {"_finish": True, "status": "success", "stop_reason": "finish_requested"},
+            None,
+            "finish",
+            "finish",
+            True,
+        ),
+        (
+            "native_task_success",
+            {
+                "_finish": True,
+                "status": "success",
+                "stop_reason": "native_task_success",
+            },
+            None,
+            "finish",
+            "finish",
+            True,
+        ),
+        (
+            "native_horizon_truncated",
+            {
+                "_finish": True,
+                "status": "failure",
+                "stop_reason": "native_horizon_truncated",
+            },
+            None,
+            "budget",
+            "budget",
+            True,
+        ),
+        ("cell_budget", None, None, "budget", "budget", True),
+        (
+            "wall_budget_exhausted",
+            None,
+            "transient timeout on last retry",
+            "timeout",
+            "timeout",
+            True,
+        ),
+        (
+            "token_window_exceeded",
+            None,
+            "estimated input tokens exceeded",
+            "budget",
+            "error",
+            True,
+        ),
+        ("model_returned_without_code", None, None, "completed", "completed", True),
+        ("cancelled", None, None, "cancelled", "cancelled", True),
+        ("host_error", None, "backend failed", "error", "error", True),
+        (
+            "execution_state_unknown",
+            {
+                "_finish": True,
+                "status": "failure",
+                "stop_reason": "execution_state_unknown",
+            },
+            None,
+            "error",
+            "error",
+            False,
+        ),
+    ],
+)
+def test_stateless_stop_info_aligns_with_shared_stop_contracts(
+    stop_reason: str,
+    finish_result: dict[str, Any] | None,
+    error: str | None,
+    expected_category: str,
+    expected_resolved_category: str,
+    expected_certain: bool,
+):
+    from rpent.planner.base import PlannerResult, exploration_handoff
+    from rpent.planner.stop import STOP_CATEGORIES, resolve_stop_info
+    from rpent.stateless.loop import _build_stateless_stop_info
+
+    info = _build_stateless_stop_info(
+        stop_reason=stop_reason,
+        finish_result=finish_result,
+        error=error,
+        execution_certain=True,
+        cleanup_complete=True,
+        process_interrupted=(stop_reason == "cancelled"),
+    )
+    assert info["reason"] == stop_reason
+    assert info["category"] == expected_category
+    assert info["category"] in STOP_CATEGORIES
+    assert info["execution_certain"] is expected_certain
+    assert info["cleanup_complete"] is True
+    assert info["allow_new_session"] is False
+
+    resolved = resolve_stop_info(
+        info,
+        reason=stop_reason,
+        error=error,
+        finish_result=finish_result,
+    )
+    assert resolved["reason"] == stop_reason
+    assert resolved["category"] == expected_resolved_category
+    assert (
+        exploration_handoff(
+            PlannerResult(
+                finish_result=finish_result,
+                error=error,
+                stop_reason=stop_reason,
+                stop_info=info,
+            )
+        )
+        == "stop"
+    )
+
+
+def test_stateless_loop_populates_stop_info_and_marks_cleanup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _FakeRobotToolkit(tmp_path / "robot")
+    policy = CodePolicyTools(
+        robot,
+        output_dir=tmp_path / "policy",
+        exclude_tools=("observe",),
+        data_tool_prefix="data_",
+        finish_any_tool=True,
+    )
+
+    def run_cell(code: str, cell_num: int) -> dict[str, Any]:
+        policy._dispatch("move_pose", {"xyz": [0.1, 0.2, 0.3], "succeed": True})
+        return {}
+
+    _bind_inprocess_executor(policy, monkeypatch, run_cell)
+
+    class _CloseFailingBackend(_FakeBackend):
+        def close(self) -> None:
+            raise RuntimeError("close failure")
+
+    backend = _CloseFailingBackend(
+        [
+            BackendTurnResult(
+                code="robo.move_pose(xyz=[0.1, 0.2, 0.3], succeed=True)",
+                accepted_cell={"accepted": True, "cell_id": "cell_000001"},
+                requests=1,
+            )
+        ]
+    )
+    try:
+        res = StatelessCodeLoop(
+            backend=backend,
+            output_dir=tmp_path / "p_stop_info",
+            max_cells=5,
+        ).solve(system_prompt="SYS", user_message="task", toolkit=policy, max_turns=5)
+    finally:
+        policy.close()
+
+    assert res.stop_reason == "native_task_success"
+    assert res.stop_info is not None
+    assert res.stop_info["reason"] == "native_task_success"
+    assert res.stop_info["category"] == "finish"
+    assert res.stop_info["execution_certain"] is True
+    assert res.stop_info["result_delivery_complete"] is True
+    assert res.stop_info["cleanup_complete"] is False
+    assert res.stop_info["allow_new_session"] is False
+
+    report = json.loads(
+        (tmp_path / "p_stop_info" / "stateless" / "report.json").read_text()
+    )
+    assert report["stop_info"] == res.stop_info

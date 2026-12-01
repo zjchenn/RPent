@@ -60,6 +60,16 @@ from rpent.stateless.history import (
     project_step_feedback,
 )
 from rpent.stateless.loop import StatelessCodeLoop
+from rpent.stateless.map_input import (
+    MAP_INPUT_GUIDANCE,
+    MAP_INPUT_POLICY,
+    MAP_TABLE_SCHEMA,
+    OBJECT_COLUMNS,
+    RELATION_COLUMNS,
+    VIEW_COLUMNS,
+    compact_map,
+    project_state_map,
+)
 
 __all__ = [
     "ApiStatelessBackend",
@@ -85,21 +95,29 @@ __all__ = [
     "FEEDBACK_POLICY",
     "HISTORY_INPUT_GUIDANCE",
     "HISTORY_INPUT_POLICY",
+    "MAP_INPUT_GUIDANCE",
+    "MAP_INPUT_POLICY",
+    "MAP_TABLE_SCHEMA",
+    "OBJECT_COLUMNS",
     "PYTHON_TOOL_DESCRIPTION",
     "PYTHON_TOOL_NAME",
     "PYTHON_TOOL_SCHEMA",
+    "RELATION_COLUMNS",
     "StatelessBackend",
     "StatelessCodeLoop",
     "StatelessLimits",
     "TurnImage",
+    "VIEW_COLUMNS",
     "build_turn_context",
     "check_input_budget",
+    "compact_map",
     "estimate_text_tokens",
     "is_capacity_retry_error",
     "is_transient_error_text",
     "is_transient_turn_error",
     "project_call_result",
     "project_history",
+    "project_state_map",
     "project_step_feedback",
     "validate_program",
 ]

@@ -239,3 +239,82 @@ def test_stateless_limits_validates_max_data_bytes():
     for bad in (0, -1, True):
         with pytest.raises(ValueError, match="max_data_bytes"):
             StatelessLimits(max_data_bytes=bad)  # type: ignore[arg-type]
+
+
+def test_build_turn_context_compacts_current_map_and_strips_historical_maps():
+    from rpent.stateless.map_input import MAP_INPUT_POLICY, MAP_TABLE_SCHEMA
+
+    detailed_map = {
+        "schema": "rpent.xr3_v3.semantic_map.v1",
+        "observation_id": "sensor_002",
+        "status": "current",
+        "objects": [
+            {
+                "id": "obj_0001",
+                "category": "cup",
+                "status": "observed",
+                "identity_verified": False,
+                "label_verified": False,
+                "center_world_m": [0.1, 0.2, 0.3],
+                "bounds_world_m": [[0.08, 0.18, 0.25], [0.12, 0.22, 0.35]],
+                "mean_rgb": [0.4, 0.5, 0.6],
+                "observation_id": "sensor_002",
+                "views": {
+                    "agentview": {
+                        "observation_id": "sensor_002",
+                        "image_sector": {"horizontal": "center", "vertical": "middle"},
+                        "fresh": True,
+                    }
+                },
+            }
+        ],
+        "relations": [],
+    }
+    raw_state = {
+        "task": "pick cup",
+        "observation_id": "sensor_002",
+        "semantic_map": detailed_map,
+    }
+    cell_records = [
+        {
+            "cell_id": "cell_000001",
+            "cell": 1,
+            "planner_turn": 1,
+            "code": "robo.move_pose(xyz=[0.1, 0.2, 0.3])",
+            "exception": None,
+            "interrupted": False,
+            "timed_out": False,
+            "namespace_reset": False,
+            "stop_reason": "cell_complete",
+            "primitive_call_count": 1,
+            "elapsed_s": 0.5,
+            "calls": [
+                {
+                    "tool": "move_pose",
+                    "arguments": {"xyz": [0.1, 0.2, 0.3]},
+                    "result": {
+                        "result": {"status": "completed", "semantic_map": detailed_map},
+                        "state": {
+                            "observation_id": "sensor_001",
+                            "semantic_map": detailed_map,
+                        },
+                    },
+                }
+            ],
+        }
+    ]
+
+    ctx = build_turn_context(
+        state=raw_state,
+        limits=StatelessLimits(),
+        namespace_epoch=0,
+        cell_records=cell_records,
+    )
+    assert ctx["map_policy"] == MAP_INPUT_POLICY
+    assert ctx["state"]["semantic_map"]["schema"] == MAP_TABLE_SCHEMA
+    assert ctx["state"]["semantic_map"]["objects"][0][0] == "obj_0001"
+    # Raw state (used by data.state()) stays detailed and unmutated.
+    assert raw_state["semantic_map"]["schema"] == "rpent.xr3_v3.semantic_map.v1"
+    # Historical receipts never carry semantic_map.
+    assert "semantic_map" not in ctx["state"]["step_feedback"][0]["result"]
+    assert "state" not in ctx["session_history"][0]

@@ -21,6 +21,7 @@ from copy import deepcopy
 from typing import Any
 
 from rpent.stateless.contracts import StatelessLimits
+from rpent.stateless.map_input import MAP_INPUT_POLICY, project_state_map
 
 HISTORY_INPUT_POLICY = "single_copy_cells_and_acts.v1"
 FEEDBACK_POLICY = "structured_no_process_logs.v1"
@@ -98,6 +99,8 @@ def project_call_result(call: Mapping[str, Any]) -> dict[str, Any]:
             projected_result = deepcopy(raw["result"])
             if isinstance(projected_result, dict):
                 projected_result.pop("robot", None)
+                projected_result.pop("semantic_map", None)
+                projected_result.pop("semantic_refresh_s", None)
         elif isinstance(raw, Mapping):
             projected_result = _strip_bulky_fields(raw)
         else:
@@ -180,7 +183,7 @@ def build_turn_context(
     cell_records: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Assemble and project the per-turn JSON context sent in the user message."""
-    state_copy = deepcopy(dict(state))
+    state_copy = project_state_map(state)
     state_copy["step_feedback"] = project_step_feedback(cell_records)
 
     cells_executed = len(cell_records)
@@ -207,6 +210,7 @@ def build_turn_context(
         "limits": limits.to_dict(),
         "namespace_epoch": namespace_epoch,
         "feedback_policy": FEEDBACK_POLICY,
+        "map_policy": MAP_INPUT_POLICY,
         "budget": {
             "task_cells_limit": limits.max_cells,
             "task_cells_executed": cells_executed,

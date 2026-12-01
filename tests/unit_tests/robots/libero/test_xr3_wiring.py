@@ -74,6 +74,7 @@ def test_xr3_code_api_supports_standard_and_pro_without_am_or_sam3(
     assert args.libero_type == expected_type
     assert config.prompt_vars["code_api"] == "xr3"
     assert config.prompt_vars["pointing_mode"] == "pixel"
+    assert config.prompt_vars["semantic_map_enabled"] is True
     assert config.task_desc["policy_kind"] is None
     assert config.use_memory is False
 
@@ -83,7 +84,7 @@ def test_xr3_code_api_supports_standard_and_pro_without_am_or_sam3(
             args, spec.resolve_dashboard(args)["runtime_components"]
         )
     }
-    assert components == {"env"}
+    assert components == {"env", "semantic_map"}
 
     started: list[str] = []
     monkeypatch.setattr(
@@ -95,7 +96,7 @@ def test_xr3_code_api_supports_standard_and_pro_without_am_or_sam3(
     )
     monkeypatch.setattr(robot_spec, "try_wait_server", lambda *a, **kw: {})
     spec.init_runtime(args, tmp_path, NullDashboardEventSink(), None)
-    assert started == ["env"]
+    assert started == ["env", "semantic_map"]
 
 
 def test_xr3_molmo_pointing_mode_requires_endpoint_and_selects_molmo(tmp_path):
@@ -133,13 +134,71 @@ def test_xr3_molmo_pointing_mode_requires_endpoint_and_selects_molmo(tmp_path):
     )
     config = spec.parse_config(args_ok)
     assert config.prompt_vars["pointing_mode"] == "molmo"
+    assert config.prompt_vars["semantic_map_enabled"] is True
     components = {
         c["name"]
         for c in select_runtime_components(
             args_ok, spec.resolve_dashboard(args_ok)["runtime_components"]
         )
     }
-    assert components == {"env", "molmo"}
+    assert components == {"env", "molmo", "semantic_map"}
+
+    # --no-map disables semantic_map component and prompt flag cleanly.
+    args_no_map = parser.parse_args(
+        [
+            "--suite",
+            "libero_10_task",
+            "--task",
+            "0",
+            "--code-api",
+            "xr3",
+            "--pointing-mode",
+            "molmo",
+            "--molmo-endpoint",
+            "http://127.0.0.1:28320",
+            "--no-map",
+        ]
+    )
+    cfg_no_map = spec.parse_config(args_no_map)
+    assert cfg_no_map.prompt_vars["semantic_map_enabled"] is False
+    components_no_map = {
+        c["name"]
+        for c in select_runtime_components(
+            args_no_map, spec.resolve_dashboard(args_no_map)["runtime_components"]
+        )
+    }
+    assert components_no_map == {"env", "molmo"}
+
+    # --semantic-map-endpoint cannot be combined with --no-map or default code-api.
+    args_bad = parser.parse_args(
+        [
+            "--suite",
+            "libero_10_task",
+            "--task",
+            "0",
+            "--code-api",
+            "xr3",
+            "--no-map",
+            "--semantic-map-endpoint",
+            "http://127.0.0.1:28325",
+        ]
+    )
+    with pytest.raises(ValueError, match="--no-map"):
+        spec.parse_config(args_bad)
+
+    args_bad_default = parser.parse_args(
+        [
+            "--suite",
+            "libero_object",
+            "--task",
+            "0",
+            "--no-am",
+            "--semantic-map-endpoint",
+            "http://127.0.0.1:28325",
+        ]
+    )
+    with pytest.raises(ValueError, match="--code-api xr3"):
+        spec.parse_config(args_bad_default)
 
     # _molmo_clients wires MolmoClient with point_mode="surface" for XR3 Molmo mode.
     clients = robot_spec._molmo_clients(args_ok, object())  # type: ignore[arg-type]

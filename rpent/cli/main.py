@@ -67,6 +67,7 @@ from rpent.planner.check import (
     EXTERNALLY_CONFIGURED_PLANNERS,
 )
 from rpent.planner.stop import resolve_stop_info
+from rpent.planner.subagents import SUBAGENT_NAMES, validate_subagent
 from rpent.robots import RunConfig, enumerate_robots, get_robot_spec, get_toolkit
 from rpent.utils.logging import get_logger, init_output_dir
 from rpent.utils.mcp_servers import (
@@ -207,6 +208,13 @@ def _build_argparser() -> argparse.ArgumentParser:
         "overrides their default model.",
     )
     ap.add_argument(
+        "--subagent",
+        choices=SUBAGENT_NAMES,
+        default=None,
+        help="Register a background subagent for api, claude_code, or codex; "
+        "it shares the main model and credentials. Request narration in the task.",
+    )
+    ap.add_argument(
         "--base-url",
         default=None,
         help=(
@@ -235,8 +243,8 @@ def _build_argparser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--no-images",
         action="store_true",
-        help="Omit images from API planner requests. With --policy-mode code, "
-        "omit tool images from Python cell replies for every supported planner. "
+        help="Omit images from main-model API planner requests (the narrator still receives images). "
+        "With --policy-mode code, omit tool images from Python cell replies for every supported planner. "
         "Use for text-only models. The API planner's read_image then "
         "returns the image name with a notice.",
     )
@@ -425,6 +433,7 @@ def _start_continuation_session(
         use_memory=args.policy_mode == "tools",
         base_url=args.base_url,
         model=args.model,
+        subagent=args.subagent,
         max_tokens=args.max_tokens,
         planner_timeout_s=args.planner_timeout_s,
         reasoning_effort=args.reasoning_effort,
@@ -519,6 +528,7 @@ def main() -> int:
     args.robot_name = early.robot_name
     try:
         validate_policy_options(args, robot_spec)
+        validate_subagent(args.planner, args.subagent)
     except ValueError as exc:
         parser.error(str(exc))
     if "--interactive" in sys.argv or "-i" in sys.argv:
@@ -671,6 +681,7 @@ def main() -> int:
         use_memory=run_config.use_memory,
         base_url=args.base_url,
         model=args.model,
+        subagent=args.subagent,
         max_tokens=args.max_tokens,
         planner_timeout_s=args.planner_timeout_s,
         reasoning_effort=args.reasoning_effort,

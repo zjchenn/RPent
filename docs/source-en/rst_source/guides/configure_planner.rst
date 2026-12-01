@@ -97,7 +97,7 @@ For a custom service, set the endpoint variable above or add ``--base-url`` to
 both the check and task commands. If both are set, ``--base-url`` takes precedence.
 
 If the model supports only text, add ``--no-images``. The planner must then rely
-on textual state, which may reduce task performance.
+on textual state, which may reduce task performance. If you enable the narrator, its model must support images because it still receives them.
 
 .. _planner-claude-code:
 
@@ -415,3 +415,50 @@ Add a Planner
 -------------
 
 See :doc:`../development/add_planner` for the developer interface to add a backend.
+
+.. _scene-narration:
+
+Narrate the Robot Camera View
+------------------------------
+
+Use the background narrator with ``api``, ``claude_code``, or ``codex``. It uses the
+main planner's model, credentials, and endpoint. This example assumes a working LIBERO
+environment, Claude authentication, and a model that accepts images. Run the commands
+from the RPent checkout.
+
+1. Install the speech component into its own environment, then start the service
+   and leave it running. The default Edge TTS voice requires network access.
+
+   .. code-block:: bash
+
+      ./rpent-install.sh install tool-narration --venv .venv-narration
+      .venv-narration/bin/python -m components.tools.narration.server
+
+2. In a second terminal, activate the LIBERO environment, then register the speech
+   tool and the narrator role:
+
+   .. code-block:: bash
+
+      source .venv-libero/bin/activate
+      rpent --robot libero --suite libero_goal_task --task 1 --seed 0 \
+        --planner claude_code --tui --subagent narrator \
+        --mcp-config components/tools/narration/mcp.example.yaml
+
+   Append “Narrate the camera view in Chinese while you work” to the task in
+   the input box, then submit it. The main agent launches the narrator on
+   request. Each round, the narrator reads the latest image and sends a short Chinese
+   description to ``tts__synthesize``. The service writes MP3 files under
+   ``logs/narration/`` on the service host without playing them.
+
+With ``api``, RPent stops narration when the main agent's current run ends or is
+cancelled; ask for narration again in a later interactive turn to restart it.
+With ``claude_code`` and ``codex``, RPent relies on the respective SDK to manage
+background subagents and their cleanup when the SDK session closes.
+
+Narrator observations and speech synthesis do not count toward the main agent's
+``--max-turns`` limit.
+
+The example uses the default ``sync_with_robot: false``, so speech synthesis
+does not trigger another robot observation. Robot actions still wait for any
+in-flight synthesis call on the same toolkit. See :ref:`external-mcp-servers`
+for scheduling and timeout settings.

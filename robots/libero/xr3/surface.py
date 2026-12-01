@@ -214,6 +214,8 @@ class Xr3LiberoToolkit(Toolkit):
 
         # Capture the initial 512x512 RGB-D boundary observation immediately.
         initial_obs = self._observations.capture(control_steps=0)
+        if initial_obs.control_steps is not None:
+            self._control_steps = int(initial_obs.control_steps)
         self._refs.capture(initial_obs)
         self._last_observed_id = initial_obs.observation_id
 
@@ -569,6 +571,8 @@ class Xr3LiberoToolkit(Toolkit):
             return
         try:
             after_obs = self._observations.capture(control_steps=self._control_steps)
+            if after_obs.control_steps is not None:
+                self._control_steps = int(after_obs.control_steps)
         except Exception as exc:
             logger.warning("failed to capture post-motion observation: %s", exc)
             if not cancelled:

@@ -164,7 +164,7 @@ class LiberoEnvFacade(BaseEnvFacade):
         self._env = env
         self._env_idx = 0
         self._closed = False
-        self._episode_finished = False
+        self._horizon_finished = False
         # Identifies what task/seed this server was launched with — the
         # client compares against its own expected values at construction
         # and refuses to talk to a stale or mis-configured server.
@@ -215,12 +215,12 @@ class LiberoEnvFacade(BaseEnvFacade):
 
     def reset(self):
         obs, info = self._env.reset()
-        self._episode_finished = False
+        self._horizon_finished = False
         obs = self._strip_obs(to_numpy_tree(obs))
         return obs, to_numpy_tree(info)
 
     def step(self, action):
-        if self._episode_finished:
+        if self._horizon_finished:
             raise RuntimeError("episode_terminal: no control executed; reset required")
         obs, rew, term, trunc, info = self._env.step(self._expand_action(action))
         obs = self._strip_obs(to_numpy_tree(obs))
@@ -232,7 +232,7 @@ class LiberoEnvFacade(BaseEnvFacade):
             and np.asarray(info.get("rpent_horizon_reached", False)).any()
         ):
             trunc = np.logical_or(trunc, True)
-        self._episode_finished = bool(np.asarray(term).any() or np.asarray(trunc).any())
+        self._horizon_finished = bool(np.asarray(trunc).any())
         return (
             obs,
             self._strip(to_numpy_tree(rew)),
@@ -242,14 +242,12 @@ class LiberoEnvFacade(BaseEnvFacade):
         )
 
     def chunk_step(self, actions, *, return_all_frames: bool = False):
-        """Run an action chunk, stopping at the first terminal step. ``actions`` shape
-        ``[chunk_size, action_dim]`` (single env).
+        """Run an action chunk, stopping immediately if the native horizon is reached.
 
-        Returns the 5-positional tuple
-        ``(obs_or_list, reward, terminated, truncated, info)``. ``obs`` is
-        ``list[Obs]`` when ``return_all_frames=True`` (full per-step
+        Input shape ``[chunk_size, action_dim]`` (single env). Returns the
+        5-positional tuple ``(obs_or_list, reward, terminated, truncated, info)``.
+        ``obs`` is ``list[Obs]`` when ``return_all_frames=True`` (full per-step
         trajectory), or just the final ``Obs`` dict when False (default).
-        All returned sequences contain only the actually executed prefix.
         """
         actions_arr = np.asarray(actions)
         if actions_arr.ndim != 2 or len(actions_arr) == 0:
@@ -262,7 +260,7 @@ class LiberoEnvFacade(BaseEnvFacade):
             terms.append(term)
             truncs.append(trunc)
             infos.append(step_info)
-            if self._episode_finished:
+            if self._horizon_finished:
                 break
         obs_field = obs_list if return_all_frames else obs_list[-1]
         return (

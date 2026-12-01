@@ -89,10 +89,10 @@ def build_env_cfg(
                 # Render depth too, so we can back-project pixels to world
                 # from depth + camera calibration
                 "camera_depths": True,
+                # Omit ignore_done so robosuite defaults to ignore_done=False and
+                # enforces native horizon (including reset settling steps),
+                # matching XR3-V3 env_server.py:96-108.
                 "horizon": max_episode_steps,
-                # RLinf counts policy steps after reset settling and owns truncation.
-                # LIBERO replaces robosuite's done flag with task success.
-                "ignore_done": True,
                 **(
                     {"robots": [os.environ["LIBERO_ROBOT_BASE"]]}
                     if os.environ.get("LIBERO_ROBOT_BASE")
@@ -164,6 +164,7 @@ class LiberoEnvFacade(BaseEnvFacade):
         self._env = env
         self._env_idx = 0
         self._closed = False
+        self._episode_finished = False
         # Identifies what task/seed this server was launched with — the
         # client compares against its own expected values at construction
         # and refuses to talk to a stale or mis-configured server.
@@ -214,47 +215,62 @@ class LiberoEnvFacade(BaseEnvFacade):
 
     def reset(self):
         obs, info = self._env.reset()
+        self._episode_finished = False
         obs = self._strip_obs(to_numpy_tree(obs))
         return obs, to_numpy_tree(info)
 
     def step(self, action):
+        if self._episode_finished:
+            raise RuntimeError("episode_terminal: no control executed; reset required")
         obs, rew, term, trunc, info = self._env.step(self._expand_action(action))
         obs = self._strip_obs(to_numpy_tree(obs))
         term = self._strip(to_numpy_tree(term))
         trunc = self._strip(to_numpy_tree(trunc))
+        info = to_numpy_tree(info)
+        if (
+            isinstance(info, dict)
+            and np.asarray(info.get("rpent_horizon_reached", False)).any()
+        ):
+            trunc = np.logical_or(trunc, True)
+        self._episode_finished = bool(np.asarray(term).any() or np.asarray(trunc).any())
         return (
             obs,
             self._strip(to_numpy_tree(rew)),
             term,
             trunc,
-            to_numpy_tree(info),
+            info,
         )
 
     def chunk_step(self, actions, *, return_all_frames: bool = False):
-        """Run a full action chunk in one RPC. ``actions`` shape
+        """Run an action chunk, stopping at the first terminal step. ``actions`` shape
         ``[chunk_size, action_dim]`` (single env).
 
         Returns the 5-positional tuple
         ``(obs_or_list, reward, terminated, truncated, info)``. ``obs`` is
         ``list[Obs]`` when ``return_all_frames=True`` (full per-step
         trajectory), or just the final ``Obs`` dict when False (default).
-        ``terminated`` / ``truncated`` carry shape ``[chunk_size]`` after
-        the leading env dim is stripped — the agent reduces across the
-        chunk itself.
+        All returned sequences contain only the actually executed prefix.
         """
-        obs_list, rew, term, trunc, info = self._env.chunk_step(
-            self._expand_chunk(actions)
-        )
-        obs_list = [self._strip_obs(to_numpy_tree(o)) for o in obs_list]
-        term = self._strip(to_numpy_tree(term))
-        trunc = self._strip(to_numpy_tree(trunc))
+        actions_arr = np.asarray(actions)
+        if actions_arr.ndim != 2 or len(actions_arr) == 0:
+            raise ValueError("nonempty [chunk, action] array required")
+        obs_list, rewards, terms, truncs, infos = [], [], [], [], []
+        for action in actions_arr:
+            obs, reward, term, trunc, step_info = self.step(action)
+            obs_list.append(obs)
+            rewards.append(reward)
+            terms.append(term)
+            truncs.append(trunc)
+            infos.append(step_info)
+            if self._episode_finished:
+                break
         obs_field = obs_list if return_all_frames else obs_list[-1]
         return (
             obs_field,
-            self._strip(to_numpy_tree(rew)),
-            term,
-            trunc,
-            to_numpy_tree(info),
+            np.asarray(rewards),
+            np.asarray(terms),
+            np.asarray(truncs),
+            infos,
         )
 
     def raw_obs(self) -> dict:

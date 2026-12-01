@@ -410,8 +410,9 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
         "--semantic-map-cuda-device",
         type=int,
         default=None,
-        help="GPU ordinal for the local semantic-map perception service. "
-        "Defaults to --cuda-device, then inherits CUDA_VISIBLE_DEVICES.",
+        help="GPU ordinal for the local semantic-map perception service; may share "
+        "GPUs with other services. Defaults to --cuda-device, then inherits "
+        "CUDA_VISIBLE_DEVICES.",
     )
     parser.add_argument(
         "--fastsam-checkpoint",
@@ -610,22 +611,29 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
         )
     output_dir = Path(output_dir)
 
+    task_desc: dict[str, Any] = {
+        "suite": args.suite,
+        "task": args.task,
+        "seed": args.seed,
+        "policy_kind": policy_kind,
+        "policy_backend": policy_backend,
+    }
+    if code_api == "xr3":
+        task_desc.update(
+            {
+                "code_api": code_api,
+                "pointing_mode": pointing_mode,
+                "semantic_map_enabled": semantic_map_enabled,
+            }
+        )
+
     return RunConfig(
         enable_direct_action=getattr(args, "enable_direct_action", False),
         recipe_tag=recipe_tag,
         output_dir=output_dir,
         prompt_vars=prompt_vars,
         use_memory=code_api != "xr3",
-        task_desc={
-            "suite": args.suite,
-            "task": args.task,
-            "seed": args.seed,
-            "code_api": code_api,
-            "pointing_mode": pointing_mode,
-            "semantic_map_enabled": semantic_map_enabled,
-            "policy_kind": policy_kind,
-            "policy_backend": policy_backend,
-        },
+        task_desc=task_desc,
     )
 
 

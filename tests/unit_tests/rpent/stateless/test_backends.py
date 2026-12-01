@@ -453,6 +453,10 @@ def _install_fake_codex_sdk(monkeypatch: pytest.MonkeyPatch, fake_codex_factory)
     fake_sdk.CodexConfig = lambda **kwargs: types.SimpleNamespace(**kwargs)
     fake_sdk.AsyncCodex = fake_codex_factory
 
+    if "rpent.planner.codex" not in sys.modules:
+        # Ensure monkeypatch teardown removes the fake-SDK-bound module even
+        # when rpent.planner.codex had not been imported before this test.
+        monkeypatch.setitem(sys.modules, "rpent.planner.codex", None)
     monkeypatch.delitem(sys.modules, "rpent.planner.codex", raising=False)
     monkeypatch.setitem(sys.modules, "openai_codex", fake_sdk)
     monkeypatch.setitem(sys.modules, "openai_codex.generated", fake_generated)

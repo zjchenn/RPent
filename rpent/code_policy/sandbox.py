@@ -11,6 +11,8 @@ import sys
 import sysconfig
 from pathlib import Path
 
+_ALLOWED_WORKER_PACKAGES: tuple[str, ...] = ("numpy", "scipy")
+
 
 def nono() -> str:
     """Return the nono launcher for code policy on Linux."""
@@ -65,13 +67,24 @@ def worker_command(scratch: Path) -> tuple[list[str], dict[str, str]]:
             if entry.exists() and entry.name not in {"site-packages", "dist-packages"}:
                 expose(entry, target / entry.name)
 
-    numpy = importlib.util.find_spec("numpy")
-    if numpy is not None and numpy.origin is not None:
-        package = Path(numpy.origin).parent
-        expose(package, packages / "numpy")
-        libraries = package.parent / "numpy.libs"
+    for name in _ALLOWED_WORKER_PACKAGES:
+        spec = importlib.util.find_spec(name)
+        if spec is None or spec.origin is None:
+            continue
+        origin = Path(spec.origin)
+        package = origin.parent
+        expose(package, packages / name)
+        # In symlink-mode virtualenvs (e.g., uv cache links), files inside a
+        # real package directory resolve to an archive root outside site-packages.
+        resolved_package = origin.resolve(strict=True).parent
+        if resolved_package != package.resolve(strict=True):
+            read.add(resolved_package)
+        libraries = package.parent / f"{name}.libs"
         if libraries.is_dir():
-            expose(libraries, packages / "numpy.libs")
+            expose(libraries, packages / f"{name}.libs")
+            for entry in libraries.iterdir():
+                if entry.is_symlink():
+                    read.add(entry.resolve(strict=True).parent)
 
     multiarch = sysconfig.get_config_var("MULTIARCH")
     for root in map(Path, ("/lib", "/lib64", "/usr/lib", "/usr/lib64")):

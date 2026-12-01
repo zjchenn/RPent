@@ -74,20 +74,41 @@ FLASH_SUITES = frozenset(
 
 def _resolve_dashboard(args: argparse.Namespace) -> DashboardSpec:
     """Build the Dashboard configuration for the selected action model."""
+    task_spec = {
+        "command": "/rpent-task",
+        "usage": "/rpent-task <suite> <task> <seed>",
+        "fields": (
+            {"name": "suite", "suggestions": LIBERO_SUITE_NAMES},
+            {"name": "task", "kind": "integer", "minimum": 0},
+            {"name": "seed", "kind": "integer", "minimum": 0},
+        ),
+        "display": "{suite} / task {task} / seed {seed}",
+        "output_slug": "{suite}_t{task}_s{seed}",
+    }
+    if getattr(args, "code_api", "default") == "xr3":
+        pointing_mode = getattr(args, "pointing_mode", "pixel")
+        return {
+            "task": task_spec,
+            "runtime_components": (
+                {"name": "env", "label": "ENV", "scope": "unique"},
+                *(
+                    ({"name": "molmo", "label": "Molmo", "scope": "shared"},)
+                    if pointing_mode == "molmo"
+                    else ()
+                ),
+            ),
+            "primitives": (
+                "move_pose",
+                "move_delta",
+                "set_gripper",
+                "ground",
+                "finish",
+            ),
+        }
     kind = "wam" if getattr(args, "am_backend", None) in WAM_BACKENDS else "vla"
     no_am = getattr(args, "no_am", False)
     return {
-        "task": {
-            "command": "/rpent-task",
-            "usage": "/rpent-task <suite> <task> <seed>",
-            "fields": (
-                {"name": "suite", "suggestions": LIBERO_SUITE_NAMES},
-                {"name": "task", "kind": "integer", "minimum": 0},
-                {"name": "seed", "kind": "integer", "minimum": 0},
-            ),
-            "display": "{suite} / task {task} / seed {seed}",
-            "output_slug": "{suite}_t{task}_s{seed}",
-        },
+        "task": task_spec,
         "runtime_components": (
             {"name": "env", "label": "ENV", "scope": "unique"},
             {
@@ -149,6 +170,22 @@ def _run_flash(toolkit, cell_tag: str, note) -> dict:
     return run_flash(toolkit, cell_tag, note)
 
 
+def _prepare_prompt_vars(
+    args: argparse.Namespace,
+    config: RunConfig,
+    runtime_kwargs: dict[str, Any],
+) -> dict[str, Any]:
+    """Expose task_language in prompt_vars for --code-api xr3 after env connects."""
+    del config
+    if getattr(args, "code_api", "default") != "xr3":
+        return {}
+    env = runtime_kwargs.get("env")
+    if env is None or not hasattr(env, "get_task_language"):
+        return {}
+    task_language = env.get_task_language()
+    return {"task_language": str(task_language)} if task_language else {}
+
+
 def get_robot_spec() -> RobotSpec:
     """Return the LIBERO robot identity, prompt bundle, and runner hooks.
 
@@ -167,6 +204,7 @@ def get_robot_spec() -> RobotSpec:
         add_cli_args=_add_cli_args,
         parse_config=_parse_config,
         init_runtime=_init_runtime,
+        prepare_prompt_vars=_prepare_prompt_vars,
         resolve_dashboard=_resolve_dashboard,
         flywheel=FLYWHEEL_CONFIG,
         supports_exploration=True,
@@ -187,6 +225,23 @@ def get_toolkit(
     state_output_dir: Path | str | None = None,
 ):
     """Return the LIBERO toolkit for the current session."""
+    code_api = config.task_desc.get("code_api") or config.prompt_vars.get(
+        "code_api", "default"
+    )
+    if code_api == "xr3":
+        from robots.libero.xr3.surface import Xr3LiberoToolkit
+
+        pointing_mode = config.task_desc.get("pointing_mode") or config.prompt_vars.get(
+            "pointing_mode", "pixel"
+        )
+        return Xr3LiberoToolkit(
+            runtime_kwargs=dict(runtime_kwargs),
+            dashboard_events=dashboard_events,
+            pointing_mode=pointing_mode,
+            mode=mode,
+            state_output_dir=state_output_dir,
+        )
+
     from robots.libero.toolkit import LiberoToolkit
 
     explore = mode == "exploration"
@@ -316,6 +371,20 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
         "other services. Defaults to --cuda-device, then the service default.",
     )
     parser.add_argument(
+        "--code-api",
+        choices=["default", "xr3"],
+        default="default",
+        help="LIBERO code-policy primitive surface: default (#371 11-primitive API) "
+        "or xr3 (XR3 five-primitive surface with 512x512 boundary RGB-D observations).",
+    )
+    parser.add_argument(
+        "--pointing-mode",
+        choices=["pixel", "molmo"],
+        default="pixel",
+        help="Grounding mode for --code-api xr3: pixel (direct [col,row] depth lookup) "
+        "or molmo (Molmo surface pointing via --molmo-endpoint).",
+    )
+    parser.add_argument(
         "--sam3-cuda-device",
         type=int,
         default=None,
@@ -337,38 +406,74 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
         raise ValueError("--task is required")
     planner = getattr(args, "planner", None)
     args.libero_type = resolve_libero_type(args.suite, args.libero_type)
+    code_api = getattr(args, "code_api", "default")
+    pointing_mode = getattr(args, "pointing_mode", "pixel")
     no_am = getattr(args, "no_am", False)
-    if no_am and args.libero_type != "standard":
-        raise ValueError("--no-am supports standard LIBERO")
-    am = select_optional_am(args, "libero")
-    wam = am if am is not None and am.is_wam else None
-    policy_kind = None if no_am else "wam" if wam else "vla"
-    policy_backend = am.backend if am is not None else None
-    if wam:
-        if planner == "flash" or getattr(args, "explore", False):
-            raise ValueError("WAM supports evaluation without Flash Mode only")
+    if code_api == "xr3":
         if args.libero_type not in ("standard", "pro"):
-            raise ValueError("WAM supports standard and pro environments only")
-        if getattr(args, "memory_profile", None) == "hf":
             raise ValueError(
-                "WAM requires --memory-profile local; no compatible HF corpus is configured"
+                "--code-api xr3 supports standard and pro environments only"
             )
-    if planner == "flash":
-        if getattr(args, "explore", False):
-            raise ValueError("Flash Mode is evaluation-only; remove --explore")
-        if args.suite not in FLASH_SUITES:
-            supported = ", ".join(sorted(FLASH_SUITES))
+        if getattr(args, "policy_mode", None) == "tools":
             raise ValueError(
-                f"--planner flash does not support --suite {args.suite!r}; "
-                f"supported suites: {supported}"
+                "--code-api xr3 requires code policy mode and cannot be used with --policy-mode tools"
             )
-        if args.molmo_endpoint is None:
-            raise ValueError("--planner flash requires --molmo-endpoint")
-    elif getattr(args, "geometry", False):
-        if args.molmo_endpoint is None:
-            raise ValueError("--geometry requires --molmo-endpoint")
-    elif args.molmo_endpoint is not None:
-        raise ValueError("--molmo-endpoint requires --planner flash or --geometry")
+        if planner == "flash" or getattr(args, "explore", False):
+            raise ValueError(
+                "--code-api xr3 supports evaluation only and cannot be used with --planner flash or --explore"
+            )
+        if getattr(args, "rgbd_tools", False) or getattr(args, "geometry", False):
+            raise ValueError(
+                "--code-api xr3 cannot be combined with --rgbd-tools or --geometry"
+            )
+        if getattr(args, "enable_direct_action", False):
+            raise ValueError(
+                "--code-api xr3 cannot be combined with --enable-direct-action"
+            )
+        if pointing_mode == "molmo" and args.molmo_endpoint is None:
+            raise ValueError(
+                "--code-api xr3 --pointing-mode molmo requires --molmo-endpoint"
+            )
+        if pointing_mode == "pixel" and args.molmo_endpoint is not None:
+            raise ValueError(
+                "--molmo-endpoint requires --planner flash, --geometry, or --code-api xr3 --pointing-mode molmo"
+            )
+        am = None
+        wam = None
+        policy_kind = None
+        policy_backend = None
+    else:
+        if no_am and args.libero_type != "standard":
+            raise ValueError("--no-am supports standard LIBERO")
+        am = select_optional_am(args, "libero")
+        wam = am if am is not None and am.is_wam else None
+        policy_kind = None if no_am else "wam" if wam else "vla"
+        policy_backend = am.backend if am is not None else None
+        if wam:
+            if planner == "flash" or getattr(args, "explore", False):
+                raise ValueError("WAM supports evaluation without Flash Mode only")
+            if args.libero_type not in ("standard", "pro"):
+                raise ValueError("WAM supports standard and pro environments only")
+            if getattr(args, "memory_profile", None) == "hf":
+                raise ValueError(
+                    "WAM requires --memory-profile local; no compatible HF corpus is configured"
+                )
+        if planner == "flash":
+            if getattr(args, "explore", False):
+                raise ValueError("Flash Mode is evaluation-only; remove --explore")
+            if args.suite not in FLASH_SUITES:
+                supported = ", ".join(sorted(FLASH_SUITES))
+                raise ValueError(
+                    f"--planner flash does not support --suite {args.suite!r}; "
+                    f"supported suites: {supported}"
+                )
+            if args.molmo_endpoint is None:
+                raise ValueError("--planner flash requires --molmo-endpoint")
+        elif getattr(args, "geometry", False):
+            if args.molmo_endpoint is None:
+                raise ValueError("--geometry requires --molmo-endpoint")
+        elif args.molmo_endpoint is not None:
+            raise ValueError("--molmo-endpoint requires --planner flash or --geometry")
 
     recipe_tag = f"{args.suite.replace('libero_', '')}_t{args.task}_s{args.seed}"
     explore = bool(getattr(args, "explore", False))
@@ -393,6 +498,7 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     )
     local_eval = (
         not explore
+        and code_api != "xr3"
         and memory_profile == "local"
         and getattr(args, "policy_mode", "tools") != "code"
     )
@@ -423,6 +529,8 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
                 "run exploration first or use --memory-profile hf"
             )
     prompt_vars = {
+        "code_api": code_api,
+        "pointing_mode": pointing_mode,
         "generic_tools": bool(
             getattr(args, "rgbd_tools", False) or getattr(args, "geometry", False)
         ),
@@ -459,10 +567,13 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
         recipe_tag=recipe_tag,
         output_dir=output_dir,
         prompt_vars=prompt_vars,
+        use_memory=code_api != "xr3",
         task_desc={
             "suite": args.suite,
             "task": args.task,
             "seed": args.seed,
+            "code_api": code_api,
+            "pointing_mode": pointing_mode,
             "policy_kind": policy_kind,
             "policy_backend": policy_backend,
         },
@@ -613,6 +724,11 @@ def _molmo_clients(args: argparse.Namespace, rpc: RpcClient) -> dict[str, Any]:
     clients = {}
     if getattr(args, "planner", None) == "flash":
         clients["molmo_client"] = MolmoClient(rpc)
+    elif (
+        getattr(args, "code_api", "default") == "xr3"
+        and getattr(args, "pointing_mode", "pixel") == "molmo"
+    ):
+        clients["molmo_client"] = MolmoClient(rpc, point_mode="surface")
     if getattr(args, "geometry", False):
         from components.tools.rgbd.geometry.local_point_agent import LocalPointAgent
 
@@ -630,6 +746,7 @@ def _init_runtime(
 ) -> tuple[list[ProcessDaemon], dict[str, Any]]:
     """Initialize every LIBERO component, or only ``components`` when given."""
     from components.models.sam3.client import Sam3Client
+    from components.sim.libero.reset_seed import RESET_PROTOCOL
     from robots.libero.env_client import LiberoEnvClient
 
     starters = {
@@ -646,6 +763,7 @@ def _init_runtime(
                     "task": args.task,
                     "seed": args.seed,
                     "max_episode_steps": args.max_episode_steps,
+                    "reset_protocol": RESET_PROTOCOL,
                 },
             )
         },

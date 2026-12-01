@@ -42,9 +42,14 @@ def system_prompt(
 
 def code_system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
     """Return operating guidance for Python cells."""
-    return code_parts.system_prompt(
-        policy_kind=(variables or {}).get("policy_kind", "vla")
-    )
+    vars_ = variables or {}
+    if vars_.get("code_api") == "xr3":
+        from robots.libero.xr3.prompts import (
+            code_system_prompt as xr3_code_system_prompt,
+        )
+
+        return xr3_code_system_prompt(vars_)
+    return code_parts.system_prompt(policy_kind=vars_.get("policy_kind", "vla"))
 
 
 def user_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:

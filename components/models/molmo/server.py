@@ -52,6 +52,48 @@ logger = get_logger("molmo_server")
 _COORDS = re.compile(r"<(?:point|points)\b[^>]*\bcoords=[\"']([^\"']+)[\"']", re.I)
 _POINT = re.compile(r"[0-9]+[ \t]+([0-9]{3,4})[ \t]+([0-9]{3,4})")
 _SINGLE_POINT = re.compile(r"(?:1[ \t]+)?[0-9]+[ \t]+([0-9]{3,4})[ \t]+([0-9]{3,4})")
+_SURFACE_POINT = re.compile(r"\s*([0-9]+)\s+([0-9]{1,4})\s+([0-9]{1,4})\s*")
+
+SURFACE_PROMPT_VERSION = "rpent.surface_point_prompt.v1"
+
+
+def surface_point_prompt(query: str) -> str:
+    """Wrap a localization query as a visible surface depth-measurement anchor."""
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("surface grounding requires a nonempty query")
+    return (
+        "Point to ONE visible surface point matching this localization request: "
+        + query.strip()
+        + " Select the requested part/region, not merely the object's visual center. "
+        "The point is a depth-measurement anchor, NOT a final gripper pose or an "
+        "empty-space waypoint. Do not add approach or height offsets. Do not "
+        "substitute the rim, another object, or the robot for a hidden target. "
+        "If the requested surface cannot be identified, return no point. "
+        "Return one point only, or none. Do not claim collision safety."
+    )
+
+
+def _parse_surface_point(answer: str) -> tuple[float, float] | None:
+    """Decode one single-image Molmo2 surface point, allowing 1-4 digit coords.
+
+    Accepts ``point-id x y`` or ``1 point-id x y`` (rejecting frame IDs other
+    than ``1``, multiple tags/points, non-numeric tokens, or out-of-range
+    coordinates outside ``[0, 1000]``).
+    """
+    matches = list(_COORDS.finditer(answer))
+    if len(matches) != 1:
+        return None
+    fields = matches[0].group(1).split()
+    if len(fields) == 4:
+        if fields.pop(0) != "1":
+            return None
+    point = _SURFACE_POINT.fullmatch(" ".join(fields))
+    if point is None:
+        return None
+    x, y = float(point.group(2)), float(point.group(3))
+    if not (0 <= x <= 1000 and 0 <= y <= 1000):
+        return None
+    return x, y
 
 
 def _identity_prompt(query: str | None, *, isolated: bool = False) -> str:
@@ -149,6 +191,8 @@ class MolmoFacade(RpcFacade):
     def _register_rpc(self) -> None:
         self._rpc["molmo.ground"] = self.ground
         self._readonly_methods.add("molmo.ground")
+        self._rpc["molmo.ground_surface"] = self.ground_surface
+        self._readonly_methods.add("molmo.ground_surface")
         self._rpc["molmo.verify"] = self.verify
         self._readonly_methods.add("molmo.verify")
 
@@ -158,12 +202,17 @@ class MolmoFacade(RpcFacade):
         prompt: str,
         *,
         require_single: bool,
+        surface_parser: bool = False,
     ) -> MolmoResult:
         """Run one grounding prompt against the loaded model."""
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         width, height = image.size
         answer = self._generate(image, prompt, 48)
-        normalized = _parse_point(answer, require_single=require_single)
+        normalized = (
+            _parse_surface_point(answer)
+            if surface_parser
+            else _parse_point(answer, require_single=require_single)
+        )
         point = None
         if normalized is not None:
             x, y = normalized
@@ -218,16 +267,21 @@ class MolmoFacade(RpcFacade):
             )
         }
 
+    def ground_surface(self, image_base64: str, query: str) -> dict[str, Any]:
+        """Locate one visible surface depth-measurement anchor using XR3 surface rules."""
+        return self.ground(image_base64, query, point_mode="surface")
+
     def ground(
         self,
         image_base64: str,
         query: str,
         *,
-        point_mode: Literal["manipulation", "native"] = "manipulation",
+        point_mode: Literal["manipulation", "native", "surface"] = "manipulation",
     ) -> dict[str, Any]:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("ground requires a non-empty query")
         query = query.strip()
+        surface_parser = False
         if point_mode == "manipulation":
             prompt = (
                 f"Point to {query} in this robot camera image. Choose the final "
@@ -238,8 +292,12 @@ class MolmoFacade(RpcFacade):
         elif point_mode == "native":
             prompt = f"Point to {query.rstrip('.')}."
             require_single = True
+        elif point_mode == "surface":
+            prompt = surface_point_prompt(query)
+            require_single = True
+            surface_parser = True
         else:
-            raise ValueError("point_mode must be manipulation or native")
+            raise ValueError("point_mode must be manipulation, native, or surface")
         if not isinstance(image_base64, str):
             raise ValueError("image_base64 must be a string")
 
@@ -247,7 +305,10 @@ class MolmoFacade(RpcFacade):
         if not image_bytes:
             raise ValueError("image_base64 is empty")
         return self._ground_bytes(
-            image_bytes, prompt, require_single=require_single
+            image_bytes,
+            prompt,
+            require_single=require_single,
+            surface_parser=surface_parser,
         ).to_dict()
 
 

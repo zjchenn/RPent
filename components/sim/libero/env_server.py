@@ -109,6 +109,8 @@ def make_env(
     seed: int,
     suite_name: str = "libero_spatial",
     max_episode_steps: int = 10000,
+    *,
+    deterministic_reset: bool = True,
 ) -> LiberoEnv:
     """Build a single-env LiberoEnv pinned to ``task_id`` / ``seed``."""
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
@@ -130,9 +132,18 @@ def make_env(
         seed=seed,
         max_episode_steps=max_episode_steps,
     )
-    return LiberoEnv(
-        cfg=cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
-    )
+    from components.sim.libero.contacts import pad_contact_worker_port
+
+    env_class: Any = LiberoEnv
+    if deterministic_reset and isinstance(env_class, type):
+        from components.sim.libero.reset_seed import deterministic_libero_class
+
+        env_class = deterministic_libero_class(env_class)
+
+    with pad_contact_worker_port(env_class):
+        return env_class(
+            cfg=cfg, num_envs=1, seed_offset=0, total_num_processes=1, worker_info=None
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -167,9 +178,13 @@ class LiberoEnvFacade(BaseEnvFacade):
                 "env.render_camera": self.render_camera,
                 "env.get_camera_meta": self.get_camera_meta,
                 "env.get_task_language": self.get_task_language,
+                "env.check_success": self.check_success,
+                "env.get_pad_contacts": self.get_pad_contacts,
             }
         )
-        self._readonly_methods.add("env.get_task_language")
+        self._readonly_methods.update(
+            {"env.get_task_language", "env.check_success", "env.get_pad_contacts"}
+        )
 
     # ---- shape helpers ----
 
@@ -332,6 +347,18 @@ class LiberoEnvFacade(BaseEnvFacade):
     def get_task_language(self) -> str | None:
         return self._env.task_descriptions[self._env_idx]
 
+    def check_success(self) -> bool:
+        """Read native LIBERO task-success predicate without stepping physics."""
+        worker = self._env.env.workers[self._env_idx]
+        return bool(np.asarray(worker.check_success()).reshape(-1)[0])
+
+    def get_pad_contacts(self) -> dict[str, Any]:
+        """Read raw Panda finger-pad contacts without stepping or mutating physics."""
+        worker = self._env.env.workers[self._env_idx]
+        if not hasattr(worker, "get_pad_contacts"):
+            return {"available": False}
+        return to_numpy_tree(worker.get_pad_contacts())
+
 
 # ---------------------------------------------------------------------------
 # Main
@@ -351,6 +378,13 @@ def main():
         "--parent-watch",
         action="store_true",
         help="watch parent process via stdin pipe and exit when it dies",
+    )
+    p.add_argument(
+        "--deterministic-reset",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Seed Python random and np.random singletons inside the LIBERO "
+        "worker before env creation and on every seed() call (XR3 parity).",
     )
     p.add_argument(
         "--cuda-device",
@@ -389,11 +423,14 @@ def main():
 
         torch.cuda.set_device(args.cuda_device)
 
+    from components.sim.libero.reset_seed import RESET_PROTOCOL
+
     raw_env = make_env(
         args.task,
         args.seed,
         suite_name=args.suite,
         max_episode_steps=args.max_episode_steps,
+        deterministic_reset=args.deterministic_reset,
     )
     facade = LiberoEnvFacade(
         raw_env,
@@ -402,6 +439,7 @@ def main():
             "task": args.task,
             "seed": args.seed,
             "max_episode_steps": args.max_episode_steps,
+            "reset_protocol": RESET_PROTOCOL if args.deterministic_reset else None,
         },
     )
     try:

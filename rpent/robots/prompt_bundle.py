@@ -29,6 +29,15 @@ from rpent.prompt.utils import PromptNode, format_prompt
 PromptFactory = Callable[..., PromptNode]
 
 
+def _robot_provides_explanation(node: PromptNode | None) -> bool:
+    """Return True if a robot's ``code_system`` already embeds explanation rules."""
+    if node is None:
+        return False
+    return "explanation keyword argument" in format_prompt(node).lower().replace(
+        "`", ""
+    )
+
+
 @dataclass(frozen=True)
 class PromptBundle:
     """Python-defined prompt factories for one robot."""
@@ -46,13 +55,38 @@ class PromptBundle:
     ) -> str:
         """Render one prompt variant (``"system"`` or ``"user"``)."""
         if variant == "system" and (variables or {}).get("policy_mode") == "code":
-            prompt = {
-                **code_policy_system_prompt(),
-                "Robot operating knowledge": self.code_system(variables)
-                if self.code_system
-                else None,
-                "API reference": "{{code_policy_api}}",
-            }
+            if (variables or {}).get("planner") == "stateless":
+                from rpent.prompt.stateless_code import (
+                    system_prompt as stateless_code_system_prompt,
+                )
+
+                robot_knowledge = (
+                    self.code_system(variables) if self.code_system else None
+                )
+                core_vars = variables
+                if (
+                    variables
+                    and variables.get("code_explanation")
+                    and _robot_provides_explanation(robot_knowledge)
+                ):
+                    core_vars = {**variables, "code_explanation": False}
+
+                prompt: PromptNode = {
+                    **stateless_code_system_prompt(core_vars),
+                    "Robot operating knowledge": robot_knowledge,
+                    "API reference": "{{code_policy_api}}",
+                    "Execution limits": "{{execution_limits}}"
+                    if "execution_limits" in (variables or {})
+                    else None,
+                }
+            else:
+                prompt = {
+                    **code_policy_system_prompt(),
+                    "Robot operating knowledge": self.code_system(variables)
+                    if self.code_system
+                    else None,
+                    "API reference": "{{code_policy_api}}",
+                }
         else:
             prompt = getattr(self, variant)(variables)
         return format_prompt(prompt, variables=variables)

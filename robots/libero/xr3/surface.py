@@ -118,6 +118,10 @@ class MolmoTarget(BaseModel):
 class Xr3LiberoToolkit(Toolkit):
     """LIBERO toolkit exposing the XR3 five-primitive surface + data.* + observe."""
 
+    # XR3 motion tools capture their own 512x512 boundary observations and
+    # return structured {"result": ..., "state": ...} receipts directly.
+    _capture_observations = False
+
     def __init__(
         self,
         *,
@@ -232,17 +236,6 @@ class Xr3LiberoToolkit(Toolkit):
     # ------------------------------------------------------------------
     # Overrides for XR3 receipt preservation & argument_error wrapping
     # ------------------------------------------------------------------
-
-    def _capture_state(
-        self,
-        name: str,
-        input_dict: dict[str, Any],
-        native: ToolResult,
-        elapsed_s: float,
-    ) -> ToolResult:
-        # XR3 motion tools capture their own 512x512 boundary observations and
-        # return structured {"result": ..., "state": ...} receipts directly.
-        return native
 
     def _argument_error_serialized(self, message: str) -> ToolResult:
         try:

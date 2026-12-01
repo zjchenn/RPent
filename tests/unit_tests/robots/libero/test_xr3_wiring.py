@@ -377,3 +377,66 @@ def test_make_env_wires_deterministic_reset_and_pad_contacts(
     )
     assert not hasattr(env_raw, "rpent_reset_protocol")
     assert created[-1]["cls"] is FakeLiberoEnv
+
+
+def test_init_runtime_expected_meta_includes_reset_protocol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from components.sim.libero.reset_seed import RESET_PROTOCOL
+    from robots.libero import env_client as env_client_mod
+    from robots.libero import robot_spec as robot_spec_mod
+    from rpent.dashboard.events import NullDashboardEventSink
+
+    seen_meta: list[dict] = []
+
+    class FakeClient:
+        def __init__(self, rpc, *, expected_meta):
+            seen_meta.append(expected_meta)
+
+    monkeypatch.setattr(env_client_mod, "LiberoEnvClient", FakeClient)
+    monkeypatch.setattr(
+        robot_spec_mod,
+        "_spawn_env_server",
+        lambda args, output_dir: (None, object()),
+    )
+    monkeypatch.setattr(
+        robot_spec_mod,
+        "try_wait_server",
+        lambda owned, events, name, rpc, daemon, timeout, post_fn: post_fn(),
+    )
+
+    args = SimpleNamespace(
+        suite="libero_10_task",
+        task=0,
+        seed=0,
+        max_episode_steps=1000,
+        libero_type="pro",
+        code_api="xr3",
+        pointing_mode="pixel",
+        policy_mode="code",
+        planner="stateless",
+        no_am=True,
+        geometry=False,
+        rgbd_tools=False,
+        env_endpoint=None,
+        sam3_endpoint=None,
+        molmo_endpoint=None,
+        am=None,
+        am_endpoint=None,
+        am_checkpoint=None,
+        am_args=None,
+    )
+    daemons, runtime_kwargs = robot_spec_mod._init_runtime(
+        args, tmp_path, NullDashboardEventSink(), {"env"}
+    )
+    assert daemons == []
+    assert "env" in runtime_kwargs
+    assert seen_meta == [
+        {
+            "suite": "libero_10_task",
+            "task": 0,
+            "seed": 0,
+            "max_episode_steps": 1000,
+            "reset_protocol": RESET_PROTOCOL,
+        }
+    ]

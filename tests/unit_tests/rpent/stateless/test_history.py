@@ -315,6 +315,23 @@ def test_build_turn_context_compacts_current_map_and_strips_historical_maps():
     assert ctx["state"]["semantic_map"]["objects"][0][0] == "obj_0001"
     # Raw state (used by data.state()) stays detailed and unmutated.
     assert raw_state["semantic_map"]["schema"] == "rpent.xr3_v3.semantic_map.v1"
-    # Historical receipts never carry semantic_map.
+    # Historical receipts never carry semantic_map or semantic_refresh_s.
     assert "semantic_map" not in ctx["state"]["step_feedback"][0]["result"]
+    assert "semantic_refresh_s" not in ctx["state"]["step_feedback"][0]["result"]
     assert "state" not in ctx["session_history"][0]
+
+    # Non-envelope receipts also strip semantic_map and semantic_refresh_s recursively.
+    flat = project_call_result(
+        {
+            "tool": "custom_act",
+            "result": {
+                "ok": True,
+                "semantic_map": detailed_map,
+                "semantic_refresh_s": 0.42,
+                "nested": {"semantic_map": detailed_map, "semantic_refresh_s": 0.1},
+            },
+        }
+    )
+    assert "semantic_map" not in flat["result"]
+    assert "semantic_refresh_s" not in flat["result"]
+    assert flat["result"]["nested"] == {}

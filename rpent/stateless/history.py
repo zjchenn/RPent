@@ -49,6 +49,7 @@ _BULKY_RESULT_KEYS = frozenset(
         "robot",
         "observation_refs",
         "semantic_map",
+        "semantic_refresh_s",
     }
 )
 

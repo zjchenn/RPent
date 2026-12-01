@@ -55,12 +55,62 @@ ROBOT_BODY_PREFIXES: tuple[str, str] = ("robot0_", "gripper0_")
 _PAD_CONTACTS_CMD = "rpent_pad_contacts"
 
 
+def unwrap_robosuite_env(env: Any) -> Any:
+    """Unwrap SeededWorker / ControlEnv / LIBERO wrappers to reach the robosuite env."""
+    cur = env
+    seen: set[int] = set()
+    while id(cur) not in seen:
+        seen.add(id(cur))
+        wrapped = getattr(cur, "wrapped", None)
+        if wrapped is not None and wrapped is not cur:
+            cur = wrapped
+            continue
+        inner = getattr(cur, "env", None)
+        if inner is not None and inner is not cur:
+            cur = inner
+            continue
+        break
+    return cur
+
+
 def unwrap_robosuite_sim(env: Any) -> Any:
     """Unwrap LIBERO/robosuite wrapper chain to reach the underlying MuJoCo ``sim``."""
-    rob = getattr(env, "env", env)
-    while hasattr(rob, "env"):
-        rob = rob.env
-    return rob.sim
+    return unwrap_robosuite_env(env).sim
+
+
+class _EpisodeStatusWorker:
+    """Attach XR3 native horizon/timestep witness to every worker ``step()`` info.
+
+    Aligned with XR3-V3 ``robots/libero/motion_sensors.py:57-85``: LIBERO replaces
+    robosuite's returned ``done`` with task success, and RLinf excludes the 15
+    reset settling steps from its external step counter. Preserving the native
+    robosuite ``done``/``timestep``/``horizon`` witness lets ``LiberoEnvFacade``
+    truncate at the exact native horizon (e.g. 6000 including reset settling).
+    """
+
+    def __init__(self, wrapped: Any) -> None:
+        self.wrapped = wrapped
+
+    def __getattr__(self, key: str) -> Any:
+        return getattr(self.wrapped, key)
+
+    def step(self, action: Any) -> Any:
+        obs, reward, success, info = self.wrapped.step(action)
+        native = unwrap_robosuite_env(self.wrapped)
+        if all(
+            hasattr(native, key)
+            for key in ("done", "timestep", "horizon", "ignore_done")
+        ):
+            info_dict = dict(info) if isinstance(info, dict) else {}
+            info_dict["rpent_horizon_reached"] = bool(
+                native.done
+                and not native.ignore_done
+                and native.timestep >= native.horizon
+            )
+            info_dict["rpent_native_timestep"] = int(native.timestep)
+            info_dict["rpent_native_horizon"] = int(native.horizon)
+            info = info_dict
+        return obs, reward, success, info
 
 
 def read_pad_contacts(
@@ -214,8 +264,14 @@ class _PadContactConnection:
                 try:
                     if self.env is None:
                         raise RuntimeError("environment not initialized in worker")
-                    sim = unwrap_robosuite_sim(self.env)
-                    result: dict[str, Any] = read_pad_contacts(sim, self.namespace)
+                    native = unwrap_robosuite_env(self.env)
+                    result: dict[str, Any] = read_pad_contacts(
+                        native.sim, self.namespace
+                    )
+                    if hasattr(native, "timestep"):
+                        result["control_steps"] = int(native.timestep)
+                    if hasattr(native, "horizon"):
+                        result["native_horizon"] = int(native.horizon)
                 except Exception as exc:
                     result = {"error": f"{type(exc).__name__}: {exc}"}
                 self.connection.send(result)
@@ -242,20 +298,25 @@ def pad_contact_worker(
     module = importlib.import_module(module_name)
     connection = _PadContactConnection(child)
 
+    def _wrap_env(created: Any) -> Any:
+        wrapped = (
+            created
+            if isinstance(created, _EpisodeStatusWorker)
+            else _EpisodeStatusWorker(created)
+        )
+        connection.set_env(wrapped)
+        return wrapped
+
     orig_offscreen = getattr(module, "OffScreenRenderEnv", None)
     if orig_offscreen is not None:
 
         def _tracked_offscreen_env(*args: Any, **kwargs: Any) -> Any:
-            created = orig_offscreen(*args, **kwargs)
-            connection.set_env(created)
-            return created
+            return _wrap_env(orig_offscreen(*args, **kwargs))
 
         module.OffScreenRenderEnv = _tracked_offscreen_env
 
     def _create() -> Any:
-        created = factory.data()
-        connection.set_env(created)
-        return created
+        return _wrap_env(factory.data())
 
     try:
         module._worker(parent, connection, SimpleNamespace(data=_create), buffer)

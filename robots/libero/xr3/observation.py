@@ -325,17 +325,21 @@ class Xr3ObservationCache:
         }
         # Boundary-only read-only pad contact query (XR3 observation.py:34-42).
         # Stubs / older env servers without get_pad_contacts degrade to available=False.
+        effective_control_steps = control_steps
         if hasattr(self._env, "get_pad_contacts"):
             pad_contacts = self._env.get_pad_contacts()
             if isinstance(pad_contacts, dict):
                 robot_raw["contact"] = pad_contacts
+                native_steps = pad_contacts.get("control_steps")
+                if isinstance(native_steps, int) and not isinstance(native_steps, bool):
+                    effective_control_steps = native_steps
         obs = Xr3Observation(
             episode_id=self.episode_id,
             observation_id=observation_id,
             frames=tuple(frames),
             robot_raw=robot_raw,
             capture_s=time.perf_counter() - started,
-            control_steps=control_steps,
+            control_steps=effective_control_steps,
         )
         self.current = obs
         self.captures += 1

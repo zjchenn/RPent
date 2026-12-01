@@ -87,6 +87,7 @@ def _resolve_dashboard(args: argparse.Namespace) -> DashboardSpec:
     }
     if getattr(args, "code_api", "default") == "xr3":
         pointing_mode = getattr(args, "pointing_mode", "pixel")
+        semantic_map_enabled = bool(getattr(args, "map", True))
         return {
             "task": task_spec,
             "runtime_components": (
@@ -94,6 +95,11 @@ def _resolve_dashboard(args: argparse.Namespace) -> DashboardSpec:
                 *(
                     ({"name": "molmo", "label": "Molmo", "scope": "shared"},)
                     if pointing_mode == "molmo"
+                    else ()
+                ),
+                *(
+                    ({"name": "semantic_map", "label": "Map", "scope": "shared"},)
+                    if semantic_map_enabled
                     else ()
                 ),
             ),
@@ -385,6 +391,37 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
         "or molmo (Molmo surface pointing via --molmo-endpoint).",
     )
     parser.add_argument(
+        "--map",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable XR3 FastSAM-x + SigLIP2 semantic map under --code-api xr3 "
+        "(default: enabled; pass --no-map to disable for ablation).",
+    )
+    parser.add_argument(
+        "--semantic-map-endpoint",
+        default=None,
+        help="[protocol://]host:port of an existing FastSAM+SigLIP2 perception server "
+        "(protocol=http|socket, defaults to http). If unset under --code-api xr3 with "
+        "--map, a local fast_perception server is spawned.",
+    )
+    parser.add_argument(
+        "--semantic-map-cuda-device",
+        type=int,
+        default=None,
+        help="GPU ordinal for the local semantic-map perception service. "
+        "Defaults to --cuda-device, then inherits CUDA_VISIBLE_DEVICES.",
+    )
+    parser.add_argument(
+        "--fastsam-checkpoint",
+        default=None,
+        help="Optional FastSAM-x checkpoint path override for --code-api xr3 semantic map.",
+    )
+    parser.add_argument(
+        "--siglip2-checkpoint",
+        default=None,
+        help="Optional SigLIP2-base checkpoint directory override for --code-api xr3 semantic map.",
+    )
+    parser.add_argument(
         "--sam3-cuda-device",
         type=int,
         default=None,
@@ -438,11 +475,18 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
             raise ValueError(
                 "--molmo-endpoint requires --planner flash, --geometry, or --code-api xr3 --pointing-mode molmo"
             )
+        if (
+            not getattr(args, "map", True)
+            and getattr(args, "semantic_map_endpoint", None) is not None
+        ):
+            raise ValueError("--semantic-map-endpoint cannot be combined with --no-map")
         am = None
         wam = None
         policy_kind = None
         policy_backend = None
     else:
+        if getattr(args, "semantic_map_endpoint", None) is not None:
+            raise ValueError("--semantic-map-endpoint requires --code-api xr3")
         if no_am and args.libero_type != "standard":
             raise ValueError("--no-am supports standard LIBERO")
         am = select_optional_am(args, "libero")
@@ -528,9 +572,11 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
                 f"local memory corpus not found at {memory_dir}; "
                 "run exploration first or use --memory-profile hf"
             )
+    semantic_map_enabled = bool(code_api == "xr3" and getattr(args, "map", True))
     prompt_vars = {
         "code_api": code_api,
         "pointing_mode": pointing_mode,
+        "semantic_map_enabled": semantic_map_enabled,
         "generic_tools": bool(
             getattr(args, "rgbd_tools", False) or getattr(args, "geometry", False)
         ),
@@ -574,6 +620,7 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
             "seed": args.seed,
             "code_api": code_api,
             "pointing_mode": pointing_mode,
+            "semantic_map_enabled": semantic_map_enabled,
             "policy_kind": policy_kind,
             "policy_backend": policy_backend,
         },
@@ -738,6 +785,44 @@ def _molmo_clients(args: argparse.Namespace, rpc: RpcClient) -> dict[str, Any]:
     return clients
 
 
+def _spawn_semantic_map_server(
+    args: argparse.Namespace,
+    output_dir: Path,
+) -> tuple[ProcessDaemon | None, RpcClient]:
+    """Connect to a shared FastSAM+SigLIP2 server or spawn a local one."""
+    endpoint = getattr(args, "semantic_map_endpoint", None)
+    if endpoint is not None:
+        return None, make_rpc_client(endpoint)
+
+    host, port = "127.0.0.1", pick_free_port()
+    cuda_dev = getattr(args, "semantic_map_cuda_device", None)
+    if cuda_dev is None:
+        cuda_dev = getattr(args, "cuda_device", None)
+    det_ckpt = getattr(args, "fastsam_checkpoint", None)
+    mat_ckpt = getattr(args, "siglip2_checkpoint", None)
+    daemon = ProcessDaemon(
+        name="semantic_map_server",
+        cmd=[
+            sys.executable,
+            "-m",
+            "components.models.fast_perception.server",
+            "--transport",
+            "http",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--parent-watch",
+            *(["--cuda-device", str(cuda_dev)] if cuda_dev is not None else []),
+            *(["--detector-checkpoint", str(det_ckpt)] if det_ckpt else []),
+            *(["--matcher-checkpoint", str(mat_ckpt)] if mat_ckpt else []),
+        ],
+        log_path=str(output_dir / "semantic_map_server.log"),
+    )
+    daemon.start()
+    return daemon, HttpRpcClient(f"http://{host}:{port}")
+
+
 def _init_runtime(
     args: argparse.Namespace,
     output_dir: Path,
@@ -745,6 +830,7 @@ def _init_runtime(
     components: set[str] | None,
 ) -> tuple[list[ProcessDaemon], dict[str, Any]]:
     """Initialize every LIBERO component, or only ``components`` when given."""
+    from components.models.fast_perception.client import FastPerceptionClient
     from components.models.sam3.client import Sam3Client
     from components.sim.libero.reset_seed import RESET_PROTOCOL
     from robots.libero.env_client import LiberoEnvClient
@@ -753,6 +839,7 @@ def _init_runtime(
         "env": lambda: _spawn_env_server(args, output_dir),
         "sam3": lambda: _spawn_sam3_server(args, output_dir),
         "molmo": lambda: _connect_molmo_server(args),
+        "semantic_map": lambda: _spawn_semantic_map_server(args, output_dir),
     }
     connectors = {
         "env": lambda rpc: {
@@ -769,6 +856,9 @@ def _init_runtime(
         },
         "sam3": lambda rpc: {"sam3_client": Sam3Client(rpc)},
         "molmo": lambda rpc: _molmo_clients(args, rpc),
+        "semantic_map": lambda rpc: {
+            "semantic_map_frontend": FastPerceptionClient(rpc)
+        },
     }
     selected = {
         component["name"]
@@ -776,7 +866,7 @@ def _init_runtime(
             args, _resolve_dashboard(args)["runtime_components"], components
         )
     }
-    wait_order = ["env", "sam3", "molmo"]
+    wait_order = ["env", "sam3", "molmo", "semantic_map"]
     if selected.intersection({"vla", "wam"}):
         am = select_am(args, "libero")
         wam = am if am.is_wam else None

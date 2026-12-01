@@ -57,6 +57,7 @@ from robots.libero.xr3.observation import (
     Xr3Observation,
     Xr3ObservationCache,
 )
+from robots.libero.xr3.semantic_map import SemanticMap
 from rpent.dashboard.events import DashboardEventSink
 from rpent.session import EnvState
 from rpent.session.env_capture import CapturingEnvClient
@@ -163,6 +164,8 @@ class Xr3LiberoToolkit(Toolkit):
         self._refs = ObservationRefs(max_bytes=max_data_bytes)
         self._last_observed_id: str | None = None
         self._acts_since_observe = False
+        self._semantic_map: SemanticMap | None = None
+        self._map_error: str | None = None
 
         self._init_primitives(runtime_kwargs=runtime_kwargs, image_size=image_size)
         self._register_xr3_tools()
@@ -181,6 +184,8 @@ class Xr3LiberoToolkit(Toolkit):
         self._state.reset()
         kwargs = dict(runtime_kwargs)
         molmo_client = kwargs.pop("molmo_client", None)
+        semantic_map_frontend = kwargs.pop("semantic_map_frontend", None)
+        semantic_map = kwargs.pop("semantic_map", None)
         kwargs.pop("geometry_grounder", None)
         kwargs.pop("model", None)
         kwargs.pop("sam3_client", None)
@@ -218,6 +223,20 @@ class Xr3LiberoToolkit(Toolkit):
             self._control_steps = int(initial_obs.control_steps)
         self._refs.capture(initial_obs)
         self._last_observed_id = initial_obs.observation_id
+
+        # Warm up and populate the initial semantic map once when enabled
+        # (matches XR3 v3_adapter.py:104-113 + runtime.py:37-44).
+        if semantic_map is not None:
+            self._semantic_map = semantic_map
+        elif semantic_map_frontend is not None:
+            self._semantic_map = SemanticMap(semantic_map_frontend)
+        if self._semantic_map is not None:
+            try:
+                self._semantic_map.refresh(initial_obs)
+                self._map_error = None
+            except Exception as exc:
+                self._map_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("initial semantic map refresh failed: %s", exc)
 
     def _register_xr3_tools(self) -> None:
         if self._pointing_mode == "pixel":
@@ -353,6 +372,19 @@ class Xr3LiberoToolkit(Toolkit):
                 else self._solved
             )
             env_terminal = self._environment_terminal()
+            map_view: dict[str, Any] | None = None
+            if self._semantic_map is not None:
+                raw_map = self._semantic_map.view()
+                map_view = {k: v for k, v in raw_map.items() if k != "timing"}
+                map_view["status"] = (
+                    "unavailable"
+                    if map_view["observation_id"] is None
+                    else "current"
+                    if map_view["observation_id"] == obs.observation_id
+                    else "historical"
+                )
+                if self._map_error:
+                    map_view["error"] = self._map_error
             return {
                 "schema": STATE_SCHEMA,
                 "task": self._task_language,
@@ -360,7 +392,7 @@ class Xr3LiberoToolkit(Toolkit):
                 "pointing_mode": self._pointing_mode,
                 "observation_id": obs.observation_id,
                 "robot": obs.robot(),
-                "semantic_map": None,
+                "semantic_map": map_view,
                 "measurements": deepcopy(self._grounding.measurements),
                 "actions_executed": self._actions_executed,
                 "task_success": task_success,
@@ -586,6 +618,17 @@ class Xr3LiberoToolkit(Toolkit):
                 )
             return
         result["observation_id"] = after_obs.observation_id
+        if not cancelled and self._semantic_map is not None:
+            try:
+                self._semantic_map.refresh(after_obs)
+                self._map_error = None
+                result["semantic_refresh_s"] = self._semantic_map.last_timing[
+                    "refresh_s"
+                ]
+            except Exception as exc:
+                self._map_error = f"{type(exc).__name__}: {exc}"
+                result["map_error"] = self._map_error
+                logger.warning("semantic map refresh failed: %s", exc)
         if not cancelled and has_ori and "execution" in result:
             self._apply_orientation_check(
                 result,
